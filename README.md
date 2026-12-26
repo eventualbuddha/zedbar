@@ -46,7 +46,7 @@ cargo add zedbar --no-default-features --features qrcode,ean
 - `encoding_rs`, `reed-solomon`, `rand`, `rand_chacha` - Required for QR code decoding (enabled with `qrcode` feature)
 - `image` - Image format loading (PNG, JPEG, etc.) - needed for tests and the `zedbarimg` binary
 - `clap` - Command-line parsing (needed for the `zedbarimg` binary)
-- `wasm-bindgen`, `js-sys`, `getrandom` - JavaScript bindings (enabled with the `wasm` feature, which is off by default and builds the [npm package](npm/README.md))
+- `wasm-bindgen`, `getrandom` - JavaScript bindings (enabled with the `wasm` feature, which is off by default and builds the [npm package](npm/README.md))
 
 **Note:** 1D barcode decoders (EAN, Code39, Code128, etc.) have **zero external dependencies**!
 

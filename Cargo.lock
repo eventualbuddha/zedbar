@@ -2613,7 +2613,6 @@ dependencies = [
  "encoding_rs",
  "getrandom 0.4.1",
  "image",
- "js-sys",
  "proptest",
  "qrcode",
  "rand 0.10.0",
