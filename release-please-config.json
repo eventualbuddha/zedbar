@@ -5,7 +5,14 @@
   "include-component-in-tag": false,
   "packages": {
     ".": {
-      "release-type": "rust"
+      "release-type": "rust",
+      "extra-files": [
+        {
+          "type": "toml",
+          "path": "benches/callgrind/Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value=='zedbar')].version"
+        }
+      ]
     }
   }
 }
