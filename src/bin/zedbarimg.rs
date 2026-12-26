@@ -28,7 +28,7 @@ compile_error!(
 use clap::Parser;
 use std::io::Write;
 use std::process;
-use zedbar::{DecoderConfig, Image, Scanner, SymbolType, config::*};
+use zedbar::{DecoderConfig, Image, QrMetadata, Scanner, SymbolType, config::*};
 
 /// Scan and decode bar codes from one or more image files
 #[derive(Parser)]
@@ -43,6 +43,10 @@ struct Args {
     /// Output decoded symbol data without converting charsets
     #[arg(long)]
     raw: bool,
+
+    /// After each QR code, print its version, error correction level and segments
+    #[arg(long, conflicts_with = "raw")]
+    metadata: bool,
 
     /// Disable all symbologies (use with --enable-* to select specific ones)
     #[arg(long)]
@@ -143,6 +147,27 @@ struct Args {
     /// Image files to scan
     #[arg(required = true)]
     files: Vec<String>,
+}
+
+fn describe_qr(qr: &QrMetadata) -> String {
+    let segments: Vec<String> = qr
+        .segments
+        .iter()
+        .map(|segment| {
+            let eci = segment
+                .eci
+                .map_or(String::new(), |eci| format!(", ECI {eci}"));
+            let len = segment.data.len();
+            let unit = if len == 1 { "byte" } else { "bytes" };
+            format!("{} ({len} {unit}{eci})", segment.mode)
+        })
+        .collect();
+    format!(
+        "version {}, error correction {}, segments: {}",
+        qr.version,
+        qr.error_correction,
+        segments.join(", ")
+    )
 }
 
 fn main() {
@@ -359,6 +384,18 @@ fn main() {
                     print!("{:?}:", symbol_type);
                     std::io::stdout().write_all(data_bytes).ok();
                     println!();
+                }
+            }
+
+            if args.metadata {
+                if let Some(qr) = symbol.qr_metadata() {
+                    println!("  {}", describe_qr(qr));
+                }
+                let parts = symbol.components();
+                for (i, part) in parts.iter().enumerate() {
+                    if let Some(qr) = part.qr_metadata() {
+                        println!("  code {} of {}: {}", i + 1, parts.len(), describe_qr(qr));
+                    }
                 }
             }
         }

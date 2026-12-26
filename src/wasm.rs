@@ -6,6 +6,7 @@ use crate::SymbolType;
 use crate::config::DecoderConfig;
 use crate::image::Image;
 use crate::scanner::Scanner;
+use crate::symbol::Symbol;
 
 #[cfg(feature = "image")]
 use image;
@@ -159,14 +160,104 @@ impl Bounds {
     }
 }
 
+/// How a QR code was encoded.
+#[wasm_bindgen]
+#[derive(Clone)]
+pub struct QrMetadata {
+    inner: crate::QrMetadata,
+}
+
+#[wasm_bindgen]
+impl QrMetadata {
+    /// The version, 1 to 40. A code is `17 + 4 * version` modules on a side.
+    #[wasm_bindgen(getter)]
+    pub fn version(&self) -> u8 {
+        self.inner.version
+    }
+
+    /// The error correction level: `"L"`, `"M"`, `"Q"` or `"H"`.
+    #[wasm_bindgen(getter, js_name = "errorCorrection")]
+    pub fn error_correction(&self) -> String {
+        self.inner.error_correction.to_string()
+    }
+
+    /// The data segments, in order.
+    #[wasm_bindgen(getter)]
+    pub fn segments(&self) -> Vec<QrSegment> {
+        self.inner
+            .segments
+            .iter()
+            .map(|segment| QrSegment {
+                inner: segment.clone(),
+            })
+            .collect()
+    }
+}
+
+/// A run of data in a QR code that uses one input mode.
+#[wasm_bindgen]
+pub struct QrSegment {
+    inner: crate::QrSegment,
+}
+
+#[wasm_bindgen]
+impl QrSegment {
+    /// The input mode: `"numeric"`, `"alphanumeric"`, `"byte"` or `"kanji"`.
+    #[wasm_bindgen(getter)]
+    pub fn mode(&self) -> String {
+        self.inner.mode.to_string()
+    }
+
+    /// The ECI designator in force, such as 26 for UTF-8, or `undefined` if
+    /// the code declared none. In a structured-append group it carries over
+    /// from earlier codes, so a missing one may have changed it unseen.
+    #[wasm_bindgen(getter)]
+    pub fn eci(&self) -> Option<u32> {
+        self.inner.eci
+    }
+
+    /// The bytes before any charset conversion: ASCII characters in the
+    /// numeric and alphanumeric modes, and Shift-JIS in kanji mode.
+    #[wasm_bindgen(getter)]
+    pub fn data(&self) -> Vec<u8> {
+        self.inner.data.clone()
+    }
+}
+
 /// A decoded barcode/QR code result.
 #[wasm_bindgen]
+#[derive(Clone)]
 pub struct DecodeResult {
     symbol_type: String,
     data: Vec<u8>,
     text: Option<String>,
     points: Vec<Point>,
     bounds: Option<Bounds>,
+    qr_metadata: Option<QrMetadata>,
+    components: Vec<DecodeResult>,
+}
+
+impl From<&Symbol> for DecodeResult {
+    fn from(s: &Symbol) -> Self {
+        Self {
+            symbol_type: s.symbol_type().to_string(),
+            data: s.raw_data().unwrap_or(s.data()).to_vec(),
+            text: s.data_string().map(|t| t.to_string()),
+            points: s
+                .points()
+                .iter()
+                .map(|p| Point { x: p.x, y: p.y })
+                .collect(),
+            bounds: s.bounds().map(|b| Bounds {
+                x: b.x,
+                y: b.y,
+                width: b.width,
+                height: b.height,
+            }),
+            qr_metadata: s.qr_metadata().map(|qr| QrMetadata { inner: qr.clone() }),
+            components: s.components().iter().map(Self::from).collect(),
+        }
+    }
 }
 
 #[wasm_bindgen]
@@ -224,6 +315,24 @@ impl DecodeResult {
     pub fn bounds(&self) -> Option<Bounds> {
         self.bounds
     }
+
+    /// How a QR code was encoded, or `undefined` for other symbologies and
+    /// for a structured-append QR group, whose `components` each have their
+    /// own.
+    #[wasm_bindgen(getter, js_name = "qrMetadata")]
+    pub fn qr_metadata(&self) -> Option<QrMetadata> {
+        self.qr_metadata.clone()
+    }
+
+    /// The symbols that make up a composite one, such as the codes of a
+    /// structured-append QR group in order, with a `"Partial"` placeholder
+    /// where codes are missing. Empty for an ordinary symbol.
+    ///
+    /// The codes of a QR group have no `data` or `text` of their own.
+    #[wasm_bindgen(getter)]
+    pub fn components(&self) -> Vec<DecodeResult> {
+        self.components.clone()
+    }
 }
 
 fn build_scanner(options: Option<ScanOptions>) -> Result<Scanner, JsValue> {
@@ -269,29 +378,7 @@ pub fn scan_grayscale(
     let mut scanner = build_scanner(options)?;
     let symbols = scanner.scan(&mut image);
 
-    Ok(symbols
-        .into_iter()
-        .map(|s| {
-            let points = s
-                .points()
-                .iter()
-                .map(|p| Point { x: p.x, y: p.y })
-                .collect();
-            let bounds = s.bounds().map(|b| Bounds {
-                x: b.x,
-                y: b.y,
-                width: b.width,
-                height: b.height,
-            });
-            DecodeResult {
-                symbol_type: s.symbol_type().to_string(),
-                data: s.raw_data().unwrap_or(s.data()).to_vec(),
-                text: s.data_string().map(|t| t.to_string()),
-                points,
-                bounds,
-            }
-        })
-        .collect())
+    Ok(symbols.iter().map(DecodeResult::from).collect())
 }
 
 /// Scan an encoded image (PNG, JPEG, BMP, WebP) for barcodes and QR codes.

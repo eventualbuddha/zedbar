@@ -25,6 +25,7 @@ function parseArgs() {
   const options = {
     quiet: false,
     raw: false,
+    metadata: false,
     files: [],
   };
 
@@ -35,6 +36,8 @@ function parseArgs() {
       options.quiet = true;
     } else if (arg === "--raw") {
       options.raw = true;
+    } else if (arg === "--metadata") {
+      options.metadata = true;
     } else if (arg === "-h" || arg === "--help") {
       showHelp();
       process.exit(0);
@@ -50,6 +53,11 @@ function parseArgs() {
       showHelp();
       process.exit(1);
     }
+  }
+
+  if (options.raw && options.metadata) {
+    console.error("Error: --metadata cannot be used with --raw");
+    process.exit(1);
   }
 
   if (options.files.length === 0) {
@@ -70,6 +78,8 @@ Scan and decode barcodes from one or more image files
 Options:
   -q, --quiet      Minimal output, only print decoded symbol data
   --raw            Output decoded symbol data without converting charsets
+  --metadata       After each QR code, print its version, error correction level
+                   and segments
   -h, --help       Print help information
   -v, --version    Print version information
 
@@ -84,6 +94,14 @@ Examples:
   zedbarimg --quiet qrcode.jpg
   zedbarimg image1.png image2.jpg image3.webp
 `);
+}
+
+function describeQr({ version, errorCorrection, segments }) {
+  const parts = segments.map(({ mode, data, eci }) => {
+    const suffix = eci === undefined ? "" : `, ECI ${eci}`;
+    return `${mode} (${data.length} ${data.length === 1 ? "byte" : "bytes"}${suffix})`;
+  });
+  return `version ${version}, error correction ${errorCorrection}, segments: ${parts.join(", ")}`;
 }
 
 function main() {
@@ -126,6 +144,18 @@ function main() {
         // Normal mode: include symbol type
         const text = symbol.text || Buffer.from(symbol.data).toString("utf8");
         console.log(`${symbol.symbolType}:${text}`);
+      }
+
+      if (options.metadata) {
+        if (symbol.qrMetadata) {
+          console.log(`  ${describeQr(symbol.qrMetadata)}`);
+        }
+        const codes = symbol.components;
+        codes.forEach(({ qrMetadata }, i) => {
+          if (qrMetadata) {
+            console.log(`  code ${i + 1} of ${codes.length}: ${describeQr(qrMetadata)}`);
+          }
+        });
       }
     }
   }

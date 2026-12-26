@@ -119,7 +119,9 @@ pub use config::DecoderConfig;
 pub use error::{Error, Result};
 pub use image::Image;
 pub use scanner::{FinderRegion, ScanResult, Scanner};
-pub use symbol::{Bounds, Orientation, Point, SymbolType};
+pub use symbol::{
+    Bounds, Orientation, Point, QrErrorCorrection, QrMetadata, QrMode, QrSegment, SymbolType,
+};
 
 #[cfg(all(test, feature = "qrcode"))]
 mod proptest_qr;

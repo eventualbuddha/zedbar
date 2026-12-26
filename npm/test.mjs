@@ -80,3 +80,31 @@ test('QR code exposes points and bounds', async () => {
   assert.equal(bounds.width, maxX - minX);
   assert.equal(bounds.height, maxY - minY);
 });
+
+test('QR code exposes how it was encoded', async () => {
+  const imageBytes = await readFile(join(examplesDir, 'test-qr-eci-multibyte.png'));
+  const [{ qrMetadata, components }] = zedbar.scanImageBytes(imageBytes);
+  assert.equal(qrMetadata.version, 1);
+  assert.equal(qrMetadata.errorCorrection, 'Q');
+  assert.deepEqual(
+    qrMetadata.segments.map(({ mode, eci, data }) => [mode, eci, data.length]),
+    [['byte', 264, 9]],
+  );
+  assert.deepEqual(components, []);
+});
+
+test('structured-append group exposes its codes', async () => {
+  const imageBytes = await readFile(join(examplesDir, 'test-qr-structured-append.png'));
+  const [{ qrMetadata, components }] = zedbar.scanImageBytes(imageBytes);
+  assert.equal(qrMetadata, undefined);
+  assert(components.length > 1);
+  for (const code of components) {
+    assert.equal(code.qrMetadata.segments[0].mode, 'byte');
+  }
+});
+
+test('other barcodes have no QR metadata', async () => {
+  const imageBytes = await readFile(join(examplesDir, 'test-ean13.png'));
+  const [result] = zedbar.scanImageBytes(imageBytes);
+  assert.equal(result.qrMetadata, undefined);
+});
