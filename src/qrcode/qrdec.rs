@@ -5733,6 +5733,7 @@ impl qr_code_data_list {
                         component_syms.push(Symbol::new(SymbolType::Partial));
                         let mut k = j + 1;
                         while k < sa_size && sa[k] < 0 {
+                            component_syms.push(Symbol::new(SymbolType::Partial));
                             k += 1;
                         }
                         j = k;
@@ -6686,6 +6687,30 @@ mod tests {
             qr_point_ccw(&[i32::MIN, i32::MIN], &[i32::MAX, 0], &[0, i32::MAX]),
             i32::MAX
         );
+    }
+
+    #[test]
+    fn each_missing_structured_append_code_has_a_placeholder() {
+        let code = |sa_index, text: &[u8]| qr_code_data {
+            entries: vec![qr_code_data_entry {
+                payload: qr_code_data_payload::Bytes(text.to_vec()),
+            }],
+            sa_index,
+            sa_size: 5,
+            ..Default::default()
+        };
+        let list = qr_code_data_list {
+            qrdata: vec![code(0, b"first"), code(3, b"fourth")],
+        };
+        let symbols = list.extract_text();
+        assert_eq!(symbols.len(), 1);
+        assert_eq!(symbols[0].data(), b"first\0fourth");
+        let found: Vec<bool> = symbols[0]
+            .components()
+            .iter()
+            .map(|c| c.symbol_type() == SymbolType::QrCode)
+            .collect();
+        assert_eq!(found, [true, false, false, true, false]);
     }
 
     #[test]
