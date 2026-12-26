@@ -450,6 +450,7 @@ impl Scanner {
 
         let mut unresolved: Vec<FinderRegion> = Vec::new();
         let mut retried = 0usize;
+        self.scanner.begin_qr_regions();
         for region in &finder_regions {
             if retried >= MAX_RETRIED_REGIONS {
                 unresolved.push(*region);
@@ -475,6 +476,10 @@ impl Scanner {
                 continue;
             };
 
+            if !self.scanner.next_qr_region() {
+                unresolved.push(*region);
+                continue;
+            }
             retried += 1;
             let decoded = SCALES.iter().any(|&scale| {
                 cropped.upscale(scale).is_some_and(|mut upscaled| {
@@ -489,6 +494,7 @@ impl Scanner {
                 unresolved.push(*region);
             }
         }
+        self.scanner.end_qr_regions();
 
         unresolved
     }
@@ -565,5 +571,35 @@ fn merge_symbols(symbols: &mut Vec<Symbol>, retry_symbols: Vec<Symbol>) {
 impl Default for Scanner {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Almost any three of these finder patterns look like the corners of a
+    /// code, and so do those in each of the region crops.
+    #[cfg(feature = "qrcode")]
+    #[test]
+    fn region_retries_share_one_search_budget() {
+        const SIDE: usize = 20;
+        const DIM: usize = SIDE * 9;
+        let data: Vec<u8> = (0..DIM * DIM)
+            .map(|i| {
+                let (x, y) = (i % DIM % 9, i / DIM % 9);
+                let ring = x.abs_diff(4).max(y.abs_diff(4));
+                if ring < 2 || ring == 3 { 0 } else { 255 }
+            })
+            .collect();
+        let config = DecoderConfig::new()
+            .enable(crate::config::QrCode)
+            .retry_undecoded_regions(true);
+        let mut scanner = Scanner::with_config(config);
+        let _ = scanner.scan(&mut Image::from_gray(&data, DIM as u32, DIM as u32).unwrap());
+
+        let (spent, limit) = scanner.scanner.qr.spent_and_limit(SIDE * SIDE);
+        assert!(spent > 0);
+        assert!(spent <= limit, "spent {spent}, over the limit of {limit}");
     }
 }
