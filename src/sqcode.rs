@@ -311,14 +311,10 @@ impl SqReader {
                 let bottom_right_source_y =
                     bottom_border[x].y + right_border[y].y - right_border[border_len - 1].y;
 
-                let data = &img.data;
-                let sample_x = top_left_source_x as usize;
-                let sample_y = top_left_source_y as usize;
-                let top_left_color = data[sample_y * img.width as usize + sample_x];
-
-                let sample_x = bottom_right_source_x as usize;
-                let sample_y = bottom_right_source_y as usize;
-                let bottom_right_color = data[sample_y * img.width as usize + sample_x];
+                let top_left_color =
+                    sample_pixel(img, top_left_source_x, top_left_source_y).ok_or(())?;
+                let bottom_right_color =
+                    sample_pixel(img, bottom_right_source_x, bottom_right_source_y).ok_or(())?;
 
                 let mixed_color = ((top_weight + left_weight) * top_left_color as f32
                     + (bottom_weight + right_weight) * bottom_right_color as f32)
@@ -403,6 +399,20 @@ fn is_black(img: &ImageData, x: i32, y: i32) -> bool {
     let data = &img.data;
     let idx = y as usize * img.width as usize + x as usize;
     is_black_color(data[idx])
+}
+
+fn sample_pixel(img: &ImageData, x: f32, y: f32) -> Option<u8> {
+    if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
+        return None;
+    }
+    let sx = x as usize;
+    let sy = y as usize;
+    let width = img.width as usize;
+    let height = img.height as usize;
+    if sx >= width || sy >= height {
+        return None;
+    }
+    img.data.get(sy * width + sx).copied()
 }
 
 fn set_dot_center(dot: &mut Dot, x: f32, y: f32) {
@@ -730,5 +740,70 @@ mod tests {
             shapes > 500 && found > 200,
             "{shapes} shapes, {found} found"
         );
+    }
+
+    #[test]
+    fn sample_pixel_rejects_out_of_bounds_and_non_finite_coords() {
+        let img = ImageData {
+            width: 4,
+            height: 3,
+            data: (0..12u8).collect(),
+        };
+        assert_eq!(sample_pixel(&img, 0.0, 0.0), Some(0));
+        assert_eq!(sample_pixel(&img, 3.9, 2.9), Some(11));
+        assert_eq!(sample_pixel(&img, -0.1, 0.0), None);
+        assert_eq!(sample_pixel(&img, 0.0, -1.0), None);
+        assert_eq!(sample_pixel(&img, 4.0, 0.0), None);
+        assert_eq!(sample_pixel(&img, 0.0, 3.0), None);
+        assert_eq!(sample_pixel(&img, f32::NAN, 0.0), None);
+        assert_eq!(sample_pixel(&img, f32::INFINITY, 0.0), None);
+    }
+
+    #[test]
+    fn decode_rejects_slanted_border_whose_samples_leave_image() {
+        // Sloping top border + tight bottom margin causes extrapolated interior
+        // sample coordinates to exceed image height; decode must return Err
+        // rather than panic.
+        let (w, h) = (76u32, 59u32);
+        let mut data = vec![255u8; (w * h) as usize];
+        let mut fill_rect = |x0: u32, y0: u32, rw: u32, rh: u32| {
+            for y in y0..(y0 + rh).min(h) {
+                for x in x0..(x0 + rw).min(w) {
+                    data[(y * w + x) as usize] = 0;
+                }
+            }
+        };
+        // Top border: 6 dots sloping downward, then top-right corner.
+        for i in 0..6u32 {
+            fill_rect(4 + i * 8, 2 + i * 3, 4, 4);
+        }
+        fill_rect(52, 20, 4, 4);
+        fill_rect(56, 24, 4, 4);
+
+        // Left border: 5 dots below top-left dot, then bottom-left corner.
+        for i in 1..=5u32 {
+            fill_rect(4, 2 + i * 8, 4, 4);
+        }
+        fill_rect(4, 50, 4, 4);
+        fill_rect(8, 54, 4, 4);
+
+        // Right border: 6 dots below top-right corner at tighter pitch.
+        for i in 0..6u32 {
+            fill_rect(54, 30 + i * 5, 4, 4);
+        }
+
+        // Bottom border: 5 dots going left from bottom-right dot to bottom-left corner.
+        for i in 1..=5u32 {
+            fill_rect(54 - i * 8, 55, 4, 4);
+        }
+
+        let mut img = ImageData {
+            width: w,
+            height: h,
+            data,
+        };
+        let mut reader = SqReader::default();
+        reader.set_enabled(true);
+        assert!(reader.decode(&mut img).is_err());
     }
 }
