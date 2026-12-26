@@ -5902,23 +5902,115 @@ fn text_is_latin1(text: &[u8]) -> bool {
     text.iter().all(|&c| !(0x80..0xA0).contains(&c))
 }
 
-fn text_is_big5(text: &[u8]) -> bool {
-    let mut i = 0;
-    while i < text.len() {
-        if text[i] == 0xFF {
-            return false;
-        } else if text[i] >= 0x80 {
-            i += 1;
-            if i >= text.len() {
-                return false;
-            }
-            if text[i] < 0x40 || (text[i] > 0x7E && text[i] < 0xA1) || text[i] > 0xFE {
-                return false;
-            }
-        }
-        i += 1;
+/// Picks between Shift-JIS and Big5, which share most of their byte pairs, or
+/// returns `None` if the text isn't valid Big5.
+fn guess_shift_jis_or_big5(text: &[u8]) -> Option<&'static Encoding> {
+    let is_valid = |enc: &'static Encoding| {
+        enc.decode_without_bom_handling_and_without_replacement(text)
+            .is_some()
+    };
+    if !is_valid(BIG5) {
+        None
+    } else if is_valid(SHIFT_JIS) && shift_jis_cost(text) < big5_cost(text) {
+        Some(SHIFT_JIS)
+    } else {
+        Some(BIG5)
     }
-    true
+}
+
+/// Roughly how many bits `text` takes to spell in Shift-JIS, going by how
+/// often each kind of character is used. The likelier reading costs less.
+fn shift_jis_cost(text: &[u8]) -> u32 {
+    let is_halfwidth = |c| (0xA1..=0xDF).contains(&c);
+    let mut has_halfwidth = false;
+    let cost = spelling_cost(text, |prev, c, rest| {
+        if is_halfwidth(c) {
+            has_halfwidth = true;
+            return match c {
+                _ if !halfwidth_kana_fits(prev, c) => 12,
+                // ｡ ｢ ｣ ､ ･
+                0xA1..=0xA5 => 5,
+                // ｰ ﾝ ﾞ ﾟ
+                0xB0 | 0xDD..=0xDF => 3,
+                _ => 6,
+            };
+        }
+        match u16::from_be_bytes([c, rest.next().copied().unwrap_or(0)]) {
+            // Hiragana and full-width katakana
+            0x829F..=0x8396 => 7,
+            // Punctuation, full-width ASCII and the common kanji
+            0x8140..=0x8197 | 0x824F..=0x829A | 0x889F..=0x9872 => 11,
+            _ => 20,
+        }
+    });
+    // Few codes use half-width katakana at all.
+    cost + if has_halfwidth { 6 } else { 0 }
+}
+
+/// Like [`shift_jis_cost`], for Big5.
+fn big5_cost(text: &[u8]) -> u32 {
+    spelling_cost(text, |_, c, rest| {
+        match u16::from_be_bytes([c, rest.next().copied().unwrap_or(0)]) {
+            // Punctuation, then the common characters by stroke count
+            0xA140..=0xA1FE | 0xA440..=0xADFE => 11,
+            0xAE40..=0xBCFE => 13,
+            0xBD40..=0xC67E => 14,
+            // The rare characters
+            0xC940..=0xF9D5 => 20,
+            // Symbols and extensions such as HKSCS
+            _ => 24,
+        }
+    })
+}
+
+/// Adds up the cost of each character. `cost` gets the lead byte before a
+/// non-ASCII character, its own lead byte, and the bytes after it.
+fn spelling_cost(
+    text: &[u8],
+    mut cost: impl FnMut(u8, u8, &mut std::slice::Iter<u8>) -> u32,
+) -> u32 {
+    let mut total = 0;
+    let mut prev = 0u8;
+    let mut rest = text.iter();
+    while let Some(&c) = rest.next() {
+        total += if c.is_ascii() {
+            6
+        } else {
+            cost(prev, c, &mut rest)
+        };
+        if prev != 0 && prev.is_ascii() != c.is_ascii() {
+            total += 3;
+        }
+        prev = c;
+    }
+    total
+}
+
+/// Whether half-width katakana or punctuation `c` can follow the byte `prev`.
+fn halfwidth_kana_fits(prev: u8, c: u8) -> bool {
+    match c {
+        // ｡ ｣ ､
+        0xA1 | 0xA4 => !matches!(prev, 0 | 0xA1 | 0xA2 | 0xA4 | 0xA5),
+        0xA3 => !matches!(prev, 0 | 0xA2 | 0xA4 | 0xA5),
+        // ･
+        0xA5 => !matches!(prev, 0xA1 | 0xA2 | 0xA4),
+        // ｦ ｯ ﾝ
+        0xA6 | 0xAF | 0xDD => !matches!(prev, 0 | 0xA1 | 0xA2 | 0xA4 | 0xA5),
+        // ｧ to ｫ, mostly after ｲ ｳ ｴ ｼ ﾁ ﾂ ﾃ ﾄ ﾌ or ﾞ
+        0xA7..=0xAB => matches!(prev, 0xB2..=0xB4 | 0xBC | 0xC1..=0xC4 | 0xCC | 0xDE),
+        // ｬ ｭ ｮ after ｷ ｼ ﾁ ﾃ ﾆ ﾋ ﾌ ﾐ ﾘ or a mark
+        0xAC..=0xAE => matches!(
+            prev,
+            0xB7 | 0xBC | 0xC1 | 0xC3 | 0xC6 | 0xCB | 0xCC | 0xD0 | 0xD8 | 0xDE | 0xDF
+        ),
+        // ｰ
+        0xB0 => prev >= 0xA7 && !matches!(prev, 0xAF | 0xDD),
+        // ﾞ after ｳ, ｶ to ﾄ or ﾊ to ﾎ
+        0xDE => matches!(prev, 0xB3 | 0xB6..=0xC4 | 0xCA..=0xCE),
+        // ﾟ after ﾊ to ﾎ
+        0xDF => matches!(prev, 0xCA..=0xCE),
+        _ => true,
+    }
 }
 
 fn enc_list_mtf(enc_list: &mut VecDeque<&'static Encoding>, enc: &'static Encoding) {
@@ -6028,12 +6120,13 @@ fn flush_byte_run(
         return true;
     } else if std::str::from_utf8(bytebuf).is_ok() {
         // Text in another encoding is rarely valid UTF-8 by accident, while
-        // UTF-8 often passes the Big5 check below. This also covers ASCII,
-        // where Shift-JIS would corrupt the backslashes used by the DoCoMo
-        // formats.
+        // UTF-8 is often valid Big5 as well. This also covers ASCII.
         enc_list_mtf(enc_list, UTF_8);
-    } else if text_is_big5(bytebuf) {
-        enc_list_mtf(enc_list, BIG5);
+    } else if let Some(enc) = guess_shift_jis_or_big5(bytebuf) {
+        // Only a guess, so it leaves the order for later runs alone.
+        let (text, _) = enc.decode_without_bom_handling(bytebuf);
+        sa_text.extend_from_slice(text.as_bytes());
+        return true;
     }
 
     // ISO 8859-1 is the character set the standard names as the default, but
@@ -6785,22 +6878,91 @@ mod tests {
         assert_eq!(ecis, [None, Some(7), Some(7), Some(26)]);
     }
 
+    fn decode_byte_run(bytes: &[u8]) -> String {
+        let mut enc_list = VecDeque::from(vec![UTF_8, SHIFT_JIS, BIG5, WINDOWS_1252]);
+        let mut text = Vec::new();
+        assert!(flush_byte_run(bytes, None, false, &mut enc_list, &mut text));
+        String::from_utf8(text).unwrap()
+    }
+
     #[test]
     fn byte_runs_prefer_valid_utf8_over_big5() {
-        let decode = |bytes: &[u8]| {
+        for text in ["José Müller, Zürich", "MECARD:N:測試;;", r"a\b"] {
+            assert_eq!(decode_byte_run(text.as_bytes()), text);
+        }
+        // Valid Big5 as well, so only the order of the checks decides.
+        assert!(!BIG5.decode("José Müller, Zürich".as_bytes()).2);
+    }
+
+    #[test]
+    fn byte_runs_tell_shift_jis_from_big5() {
+        for text in [
+            "日本",
+            "東京都 渋谷区",
+            "ﾃﾞｻﾞｲﾝQR",
+            "ｼｬｯﾄﾀﾞｳﾝ",
+            "ﾊﾞｰｺｰﾄﾞ",
+            "ｶﾀｶﾅﾃｽﾄ｡",
+            "｢ﾃﾞｻﾞｲﾝ｣",
+            "ｺｰﾄﾞｦﾖﾝﾃﾞﾈ",
+            "ﾃﾞｻﾞｲﾝQR･ﾃｽﾄ",
+            "ﾒｰｶｰ｢ｿﾆｰ｣",
+            "QRｦﾖﾐﾄﾘﾏｽ｡",
+            "｢ｶﾀｶﾅﾃｽﾄ｡｣",
+            "ﾃﾞｻﾞｲﾝ･･･ﾃｽﾄ",
+            "ｺｰﾋｰ",
+            "珈琲ｺｰﾋｰ",
+        ] {
+            let (sjis, _, _) = SHIFT_JIS.encode(text);
+            assert_eq!(decode_byte_run(&sjis), text);
+        }
+        // Many of these are also plausible half-width katakana.
+        for text in [
+            "MECARD:N:測試;;",
+            "謝謝",
+            "應該",
+            "台北市信義區",
+            "請問這裡是哪裡",
+            "毫無疑問",
+            "將親城裡一天",
+            "還有個",
+        ] {
+            let (big5, _, _) = BIG5.encode(text);
+            assert_eq!(decode_byte_run(&big5), text);
+        }
+        // The last character is in HKSCS, which `BIG5` can't encode.
+        assert_eq!(decode_byte_run(b"\xAD\xBB\xB4\xE4\x90\x68"), "香港邨");
+    }
+
+    #[test]
+    fn a_guessed_run_does_not_decide_later_ones() {
+        for runs in [
+            [(BIG5, "測試"), (SHIFT_JIS, "日本"), (BIG5, "測試")],
+            [
+                (WINDOWS_1252, "café"),
+                (BIG5, "測試"),
+                (WINDOWS_1252, "© 2025"),
+            ],
+            [
+                (WINDOWS_1252, "café"),
+                (SHIFT_JIS, "ﾃﾞｻﾞｲﾝQR"),
+                (WINDOWS_1252, "© 2025"),
+            ],
+        ] {
             let mut enc_list = VecDeque::from(vec![UTF_8, SHIFT_JIS, BIG5, WINDOWS_1252]);
             let mut text = Vec::new();
-            assert!(flush_byte_run(bytes, None, false, &mut enc_list, &mut text));
-            String::from_utf8(text).unwrap()
-        };
-
-        for text in ["José Müller, Zürich", "MECARD:N:測試;;", r"a\b"] {
-            assert!(text_is_big5(text.as_bytes()));
-            assert_eq!(decode(text.as_bytes()), text);
+            for (enc, run) in runs {
+                let (bytes, _, _) = enc.encode(run);
+                assert!(flush_byte_run(
+                    &bytes,
+                    None,
+                    false,
+                    &mut enc_list,
+                    &mut text
+                ));
+            }
+            assert_eq!(String::from_utf8(text).unwrap(), runs.map(|r| r.1).concat());
         }
-
-        let (big5, _, _) = BIG5.encode("MECARD:N:測試;;");
-        assert_eq!(decode(&big5), "MECARD:N:測試;;");
     }
 
     #[test]
