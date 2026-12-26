@@ -27,7 +27,7 @@ use crate::{
         binarize::binarize,
         util::{qr_ihypot, qr_ilog, qr_isqrt},
     },
-    symbol::Symbol,
+    symbol::{QrErrorCorrection, QrMetadata, QrMode, QrSegment, Symbol},
 };
 
 use super::bch15_5::bch15_5_correct;
@@ -5206,6 +5206,42 @@ pub(crate) struct qr_code_data {
 }
 
 impl qr_code_data {
+    /// Describe how the code was encoded. `eci` is the designator in force,
+    /// carried from one code of a structured-append group to the next.
+    fn metadata(&self, eci: &mut Option<u32>) -> QrMetadata {
+        let mut segments = Vec::new();
+        for entry in &self.entries {
+            let (mode, data) = match &entry.payload {
+                qr_code_data_payload::Numeric(data) => (QrMode::Numeric, data),
+                qr_code_data_payload::Alphanumeric(data) => (QrMode::Alphanumeric, data),
+                qr_code_data_payload::Bytes(data) => (QrMode::Byte, data),
+                qr_code_data_payload::Kanji(data) => (QrMode::Kanji, data),
+                qr_code_data_payload::ExtendedChannelInterpretation(val) => {
+                    *eci = Some(*val);
+                    continue;
+                }
+                qr_code_data_payload::StructuredAppendedHeaderData(_)
+                | qr_code_data_payload::Fnc1FirstPositionMarker
+                | qr_code_data_payload::ApplicationIndicator(_) => continue,
+            };
+            segments.push(QrSegment {
+                mode,
+                eci: *eci,
+                data: data.clone(),
+            });
+        }
+        QrMetadata {
+            version: self.version,
+            error_correction: match self.ecc_level {
+                0 => QrErrorCorrection::L,
+                1 => QrErrorCorrection::M,
+                2 => QrErrorCorrection::Q,
+                _ => QrErrorCorrection::H,
+            },
+            segments,
+        }
+    }
+
     /// Parse QR code data from corrected codewords
     ///
     /// Decodes the various data modes (numeric, alphanumeric, byte, Kanji, etc.)
@@ -5710,6 +5746,7 @@ impl qr_code_data_list {
                 }
 
                 let mut eci: Option<&'static Encoding> = None;
+                let mut eci_designator = None;
                 // Note: encoding_rs treats ISO-8859-1 as WINDOWS-1252 per WHATWG spec,
                 // but for QR codes we want the actual ISO-8859-1 behavior (bytes 0x80-0x9F as-is)
                 // So we use WINDOWS_1252 which is close enough for most cases
@@ -5752,6 +5789,7 @@ impl qr_code_data_list {
                     sym.add_point(qrdataj.bbox[2][0], qrdataj.bbox[2][1]);
                     sym.add_point(qrdataj.bbox[3][0], qrdataj.bbox[3][1]);
                     sym.add_point(qrdataj.bbox[1][0], qrdataj.bbox[1][1]);
+                    sym.qr_metadata = Some(qrdataj.metadata(&mut eci_designator));
 
                     let entries = &qrdataj.entries;
                     for entry in entries.iter() {

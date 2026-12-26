@@ -287,6 +287,22 @@ h3 {
   color: var(--muted);
 }
 
+.qr-details {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin: 0 0 0.75rem;
+  padding: 0;
+  list-style: none;
+}
+
+.qr-details li {
+  font-size: 0.8rem;
+  padding: 0.1rem 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+
 /* View tabs */
 .view-tabs {
   display: flex;

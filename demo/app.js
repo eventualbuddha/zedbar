@@ -379,7 +379,7 @@ function displayResults(results, elapsed) {
     copyBtn.innerHTML = clipboardIcon() + " Copy";
 
     dataArea.append(content, copyBtn);
-    card.append(header, tabs, dataArea);
+    card.append(header, ...qrDetails(result), tabs, dataArea);
     resultsContainer.appendChild(card);
 
     // Tab switching
@@ -409,6 +409,41 @@ function displayResults(results, elapsed) {
     // Show text tab for text data, hex tab for binary data
     showView(isBinary ? "hex" : views[0].id);
   }
+}
+
+// -- QR metadata --
+
+// One line per QR code: a structured-append group has several.
+function qrDetails(result) {
+  if (result.qrMetadata) return [qrDetailsLine(result.qrMetadata)];
+
+  const codes = result.components;
+  return codes.flatMap(({ qrMetadata }, i) =>
+    qrMetadata ? [qrDetailsLine(qrMetadata, `Code ${i + 1} of ${codes.length}`)] : [],
+  );
+}
+
+function qrDetailsLine({ version, errorCorrection, segments }, label) {
+  const size = 17 + 4 * version;
+  const items = [
+    `Version ${version} (${size}\u00d7${size})`,
+    `Error correction ${errorCorrection}`,
+    ...segments.map(({ mode, data, eci }) => {
+      const bytes = `${data.length} byte${data.length !== 1 ? "s" : ""}`;
+      const name = mode[0].toUpperCase() + mode.slice(1);
+      return `${name}: ${bytes}${eci === undefined ? "" : `, ECI ${eci}`}`;
+    }),
+  ];
+  if (label) items.unshift(label);
+
+  const list = document.createElement("ul");
+  list.className = "qr-details";
+  for (const item of items) {
+    const li = document.createElement("li");
+    li.textContent = item;
+    list.appendChild(li);
+  }
+  return list;
 }
 
 // -- Binary detection --

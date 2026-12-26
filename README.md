@@ -125,6 +125,26 @@ reported as `max - min` of the recorded points (the extent between the
 outermost points), not as a pixel count. Both return empty / `None` for
 symbols that did not record any points.
 
+### How a QR Code Was Encoded
+
+`qr_metadata()` reports a QR code's version, error correction level, and
+segments, each with its input mode, ECI designator and raw bytes:
+
+```rust
+for symbol in symbols {
+    if let Some(qr) = symbol.qr_metadata() {
+        println!("version {}, level {}", qr.version, qr.error_correction);
+        for segment in &qr.segments {
+            println!("  {}, ECI {:?}: {:?}", segment.mode, segment.eci, segment.data);
+        }
+    }
+}
+```
+
+A byte segment whose `eci` is `None` did not name its charset, so `data()`
+holds a guess. For a structured-append group, call `qr_metadata()` on each of
+its `components()`.
+
 ### Choosing Symbologies
 
 `DecoderConfig::new()` starts **empty** — opt in to each symbology you need:
@@ -269,7 +289,7 @@ zedbarimg barcode.png qrcode.jpg
 ```
 
 `--quiet` prints only the decoded data, `--raw` leaves it unconverted by any
-charset, and `--disable-all` plus the `--enable-*` flags narrow the scan to
+charset, `--metadata` adds how each QR code was encoded, and `--disable-all` plus the `--enable-*` flags narrow the scan to
 chosen symbologies. `zedbarimg --help` lists them all.
 
 From a checkout of this repository, where the test images live:

@@ -39,6 +39,9 @@ zedbarimg --quiet qrcode.png
 # Raw mode (decoded bytes, no charset conversion)
 zedbarimg --raw qrcode.png
 
+# Also print each QR code's version, error correction level and segments
+zedbarimg --metadata qrcode.png
+
 # Show help
 zedbarimg --help
 ```
@@ -149,6 +152,20 @@ const results = scanImageBytes(imageBytes, options);
 - `text` (`string | undefined`) - The data as a string. For QR codes the encoding is detected (UTF-8, Shift-JIS, Windows-1252, or whatever an ECI designator names) and converted; for linear barcodes the data is always ASCII. SQ codes carry arbitrary binary, so this is `undefined` for them unless those bytes happen to be valid UTF-8.
 - `points` (`Point[]`) - Position points in image coordinates. For QR codes, the four corners of the QR's bounding rectangle (in implementation-defined order). For linear barcodes, one or more touchpoints accumulated as the symbol was scanned. Empty if no points were recorded.
 - `bounds` (`Bounds | undefined`) - Axis-aligned bounding rectangle of `points`, or `undefined` if no points were recorded.
+- `qrMetadata` (`QrMetadata | undefined`) - How a QR code was encoded. `undefined` for other formats, and for a structured-append group, whose `components` each have their own.
+- `components` (`DecodeResult[]`) - The symbols that make up a composite one, such as the codes of a structured-append QR group in order, with a `"Partial"` placeholder where codes are missing. The codes of a QR group have no `data` or `text` of their own. Empty for an ordinary symbol.
+
+### `QrMetadata`
+
+- `version` (`number`) - 1 to 40. A code is `17 + 4 * version` modules on a side.
+- `errorCorrection` (`string`) - `"L"`, `"M"`, `"Q"` or `"H"`.
+- `segments` (`QrSegment[]`) - The data segments, in order.
+
+### `QrSegment`
+
+- `mode` (`string`) - `"numeric"`, `"alphanumeric"`, `"byte"` or `"kanji"`.
+- `eci` (`number | undefined`) - The ECI designator in force, such as 26 for UTF-8. `undefined` means the code declared none, so the charset of byte data had to be guessed.
+- `data` (`Uint8Array`) - The bytes before any charset conversion: ASCII characters in the numeric and alphanumeric modes, and Shift-JIS in kanji mode.
 
 ### `Point`
 

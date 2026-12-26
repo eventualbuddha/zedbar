@@ -71,6 +71,7 @@ pub struct Symbol {
     pub(crate) orientation: Orientation,
     pub(crate) components: Vec<Symbol>,
     pub(crate) quality: i32,
+    pub(crate) qr_metadata: Option<QrMetadata>,
 }
 
 // Internal API
@@ -158,6 +159,29 @@ impl Symbol {
         &self.components
     }
 
+    /// Get how a QR code was encoded: its version, error correction level,
+    /// and segments with their input modes and ECI designators.
+    ///
+    /// Returns `None` for every other symbology, and for a structured-append
+    /// QR group, which has no single version or level: each of its
+    /// [`components`](Self::components) that was found has its own.
+    ///
+    /// ```no_run
+    /// # use zedbar::{Image, Scanner};
+    /// # let mut image = Image::from_gray(&[0; 100], 10, 10).unwrap();
+    /// for symbol in Scanner::new().scan(&mut image) {
+    ///     if let Some(qr) = symbol.qr_metadata() {
+    ///         println!("version {}, level {}", qr.version, qr.error_correction);
+    ///         for segment in &qr.segments {
+    ///             println!("{} segment, ECI {:?}", segment.mode, segment.eci);
+    ///         }
+    ///     }
+    /// }
+    /// ```
+    pub fn qr_metadata(&self) -> Option<&QrMetadata> {
+        self.qr_metadata.as_ref()
+    }
+
     /// Get the recorded position points of this symbol in image coordinates.
     ///
     /// For QR codes, this is the four corner points of the QR's bounding
@@ -204,6 +228,83 @@ impl Symbol {
             y: min_y,
             width,
             height,
+        })
+    }
+}
+
+/// How a QR code was encoded. See [`Symbol::qr_metadata`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct QrMetadata {
+    /// The version, 1 to 40. A code is `17 + 4 * version` modules on a side.
+    pub version: u8,
+    /// The error correction level.
+    pub error_correction: QrErrorCorrection,
+    /// The data segments, in order.
+    pub segments: Vec<QrSegment>,
+}
+
+/// A run of data in a QR code that uses one input mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct QrSegment {
+    /// The input mode.
+    pub mode: QrMode,
+    /// The ECI designator in force, such as 26 for UTF-8, including one this
+    /// library has no charset for. `None` means the code declared none, so the
+    /// charset of any [`Byte`](QrMode::Byte) data had to be guessed.
+    pub eci: Option<u32>,
+    /// The bytes before any charset conversion: ASCII characters in the
+    /// numeric and alphanumeric modes, and Shift-JIS in kanji mode.
+    pub data: Vec<u8>,
+}
+
+/// The input mode of a [`QrSegment`].
+///
+/// `Display` gives the lowercase name, such as `alphanumeric`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum QrMode {
+    Numeric,
+    Alphanumeric,
+    Byte,
+    Kanji,
+}
+
+impl Display for QrMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Numeric => "numeric",
+            Self::Alphanumeric => "alphanumeric",
+            Self::Byte => "byte",
+            Self::Kanji => "kanji",
+        })
+    }
+}
+
+/// The error correction level of a QR code, with the share of its codewords
+/// that can be restored.
+///
+/// `Display` gives the letter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum QrErrorCorrection {
+    /// About 7%.
+    L,
+    /// About 15%.
+    M,
+    /// About 25%.
+    Q,
+    /// About 30%.
+    H,
+}
+
+impl Display for QrErrorCorrection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::L => "L",
+            Self::M => "M",
+            Self::Q => "Q",
+            Self::H => "H",
         })
     }
 }
