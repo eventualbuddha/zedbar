@@ -73,12 +73,64 @@ const QR_LARGE_VERSION_SLACK: i32 = 3;
 /// code" the way the public API describes.
 const MAX_FAIL_REGIONS: usize = 64;
 
-/// Ceiling on the failed-triplet budget contributed by the centre count.
+/// Bounds the work `QrReader::match_centers` may do, in geometric triplet
+/// checks.
 ///
-/// Keeps a densely cluttered image from turning the cubic triplet search into
-/// hundreds of thousands of homography fits. 64K failures is still an order of
-/// magnitude above what any of the multi-code test images consume.
-const MAX_FAILURE_BUDGET: i32 = 1 << 16;
+/// The search over triplets is cubic in the number of centers, so an image
+/// full of finder patterns needs a limit on every triplet it looks at, not
+/// just on those worth a decode attempt. The limit counts work instead of time
+/// so that the same image always gives the same result.
+#[derive(Debug, Clone, Copy)]
+struct SearchBudget(u64);
+
+impl SearchBudget {
+    /// A failed decode attempt costs about as much as this many checks.
+    const ATTEMPT: u64 = 4096;
+    /// What each decoded code adds, so a page of many codes can finish.
+    const DECODE_CREDIT: u64 = 64 * Self::ATTEMPT;
+    /// The budget for a whole image. The page of 140 codes in the test images
+    /// is the most demanding known, at about 4 attempts per center.
+    fn for_image(ncenters: usize) -> Self {
+        Self((8 * ncenters as u64).clamp(1024, 16384) * Self::ATTEMPT)
+    }
+
+    /// Uses up `work`, returning whether any budget is left.
+    fn spend(&mut self, work: u64) -> bool {
+        self.0 = self.0.saturating_sub(work);
+        self.0 > 0
+    }
+}
+
+/// The search budget for re-scanning region crops of one image.
+#[derive(Debug, Clone, Copy)]
+struct RegionBudget {
+    /// What is left for all regions together.
+    pool: SearchBudget,
+    /// What is left for the current region, across every scale and polarity it
+    /// is scanned at, so that one cluttered region cannot take the whole pool.
+    region: SearchBudget,
+}
+
+impl RegionBudget {
+    const PER_REGION: u64 = 1024 * SearchBudget::ATTEMPT;
+    const POOL: u64 = 4 * Self::PER_REGION;
+
+    fn new() -> Self {
+        Self {
+            pool: SearchBudget(Self::POOL),
+            region: SearchBudget(0),
+        }
+    }
+
+    fn begin_region(&mut self) {
+        self.region = SearchBudget(self.pool.0.min(Self::PER_REGION));
+    }
+
+    fn spend(&mut self, work: u64) {
+        self.pool.spend(work);
+        self.region.spend(work);
+    }
+}
 
 /// Helper function: divide with exact rounding
 ///
@@ -4246,6 +4298,13 @@ pub(crate) struct QrReader {
     /// re-sampled with the offsets its timing patterns report. Always on in
     /// production; a test turns it off to show the correction did the work.
     pub(crate) timing_correction: bool,
+    /// What is left for matching centers in the current image.
+    budget: SearchBudget,
+    /// Takes the place of a budget per image while region crops are scanned.
+    region_budget: Option<RegionBudget>,
+    /// Work spent on every image so far, for tests to check the budgets by.
+    #[cfg(test)]
+    total_spent: u64,
 }
 
 impl Default for QrReader {
@@ -4255,11 +4314,42 @@ impl Default for QrReader {
             rng: ChaCha8Rng::from_seed([0u8; 32]),
             finder_lines: [QrFinderLines::default(), QrFinderLines::default()],
             timing_correction: true,
+            budget: SearchBudget::for_image(0),
+            region_budget: None,
+            #[cfg(test)]
+            total_spent: 0,
         }
     }
 }
 
 impl QrReader {
+    /// Makes the images scanned until `end_regions` share one search budget.
+    pub(crate) fn begin_regions(&mut self) {
+        self.region_budget = Some(RegionBudget::new());
+    }
+
+    /// Moves on to the next region, which gets its own part of the shared
+    /// budget. Returns `false` if there is nothing left for it.
+    pub(crate) fn next_region(&mut self) -> bool {
+        self.region_budget.as_mut().is_none_or(|budget| {
+            budget.begin_region();
+            budget.region.0 > 0
+        })
+    }
+
+    /// The work spent so far, and the most that one image with `ncenters`
+    /// centers and all of its region crops may spend.
+    #[cfg(test)]
+    pub(crate) fn spent_and_limit(&self, ncenters: usize) -> (u64, u64) {
+        let limit = SearchBudget::for_image(ncenters).0 + RegionBudget::POOL;
+        (self.total_spent, limit)
+    }
+
+    /// Gives each scanned image its own search budget again.
+    pub(crate) fn end_regions(&mut self) {
+        self.region_budget = None;
+    }
+
     /// reset finder state between scans
     pub(crate) fn reset(&mut self) {
         self.finder_lines[0].lines.clear();
@@ -4659,28 +4749,6 @@ impl QrReader {
         // The number of centers should be small, so an O(n^3) exhaustive search of
         // which ones go together should be reasonable.
         let mut mark = vec![0u8; _centers.len()];
-        // Scale the failure limit with the number of centers to handle images
-        // containing many QR codes. When centers are sorted by edge_pts count
-        // (for quality), the three finder centers of a single QR code can end up
-        // far apart in the sorted array if they have different edge_pts counts.
-        // This causes many more failed triplet attempts before finding valid ones.
-        // zbar's budget is `max(8192, width * height >> 9)`. The extra
-        // n^2 term widens it for images holding many codes, where the three
-        // centers of one code can sit far apart in the confidence-sorted
-        // array. It needs a ceiling of its own: the triplet search is cubic
-        // in the number of centers, so on a cluttered image an uncapped n^2
-        // budget is hundreds of thousands of `try_configuration` calls — and
-        // the counter already resets after every successful decode, which is
-        // what actually carries a page of many codes through.
-        let ncenters = _centers.len() as i32;
-        let nfailures_max = i32::max(
-            8192,
-            i32::max(
-                (width * height) >> 9,
-                ncenters.saturating_mul(ncenters).min(MAX_FAILURE_BUDGET),
-            ),
-        );
-        let mut nfailures = 0;
 
         for i in 0.._centers.len() {
             // TODO: We might be able to accelerate this step significantly by
@@ -4697,6 +4765,10 @@ impl QrReader {
                     }
 
                     if mark[k] == 0 {
+                        if !self.budget.spend(1) {
+                            return;
+                        }
+
                         // Quick geometric pre-filter: for a valid QR code, the
                         // three finder centers form a right isosceles triangle.
                         // Check two properties:
@@ -4704,8 +4776,7 @@ impl QrReader {
                         // 2. Right angle: max_dist² ≈ sum of the other two dist²
                         //    (Pythagorean theorem, with generous tolerance for
                         //    perspective distortion)
-                        // These checks are much cheaper than try_configuration and
-                        // don't count as failures.
+                        // These checks are much cheaper than try_configuration.
                         let d_ij = qr_point_distance2(&_centers[i].pos, &_centers[j].pos);
                         let d_ik = qr_point_distance2(&_centers[i].pos, &_centers[k].pos);
                         let d_jk = qr_point_distance2(&_centers[j].pos, &_centers[k].pos);
@@ -4747,6 +4818,10 @@ impl QrReader {
                                 point[0] >>= QR_FINDER_SUBPREC;
                                 point[1] >>= QR_FINDER_SUBPREC;
                             }
+
+                            // Before the search for a code inside this one,
+                            // which draws on the same budget.
+                            self.budget.0 += SearchBudget::DECODE_CREDIT;
 
                             // Mark these centers as used
                             mark[i] = 1;
@@ -4811,8 +4886,6 @@ impl QrReader {
                                 }
                             }
 
-                            nfailures = 0;
-
                             // Add the data to the list
                             qrlist.qrdata.push(qrdata);
                         } else {
@@ -4851,12 +4924,9 @@ impl QrReader {
                                 }
                             }
 
-                            nfailures += 1;
-                            if nfailures > nfailures_max {
-                                // Give up.
-                                // We're unlikely to find a valid code in all this clutter, and we
-                                // could spend quite a lot of time trying.
-                                // mark will be automatically freed by Drop
+                            // We're unlikely to find a valid code in all this
+                            // clutter, so give up once the budget is gone.
+                            if !self.budget.spend(SearchBudget::ATTEMPT) {
                                 return;
                             }
                         }
@@ -4927,6 +4997,12 @@ impl QrReader {
         let mut qrlist = qr_code_data_list::default();
         let mut triplet_fail_regions: Vec<BBox> = Vec::new();
 
+        self.budget = match self.region_budget {
+            Some(budget) => budget.region,
+            None => SearchBudget::for_image(centers.len()),
+        };
+        let granted = self.budget.0;
+
         if centers.len() >= 3 {
             self.match_centers(
                 &mut qrlist,
@@ -4970,6 +5046,15 @@ impl QrReader {
                     &mut triplet_fail_regions,
                 );
             }
+        }
+
+        let spent = granted.saturating_sub(self.budget.0);
+        if let Some(budget) = &mut self.region_budget {
+            budget.spend(spent);
+        }
+        #[cfg(test)]
+        {
+            self.total_spent += spent;
         }
 
         let symbols = if !qrlist.qrdata.is_empty() {
@@ -6616,6 +6701,54 @@ mod tests {
 
         let (big5, _, _) = BIG5.encode("MECARD:N:測試;;");
         assert_eq!(decode(&big5), "MECARD:N:測試;;");
+    }
+
+    #[test]
+    fn a_cluttered_region_leaves_budget_for_the_others() {
+        let mut reader = QrReader::default();
+        reader.begin_regions();
+        for _ in 0..RegionBudget::POOL / RegionBudget::PER_REGION {
+            assert!(reader.next_region());
+            let budget = reader.region_budget.as_mut().unwrap();
+            // The first scan of a region may leave nothing for its later ones.
+            budget.spend(budget.region.0);
+            assert_eq!(budget.region.0, 0);
+        }
+        assert!(!reader.next_region());
+
+        reader.end_regions();
+        assert!(reader.next_region());
+    }
+
+    /// No three centers in a row form a right triangle, so none gets as far as
+    /// a decode attempt, but looking at them all has to be paid for.
+    #[test]
+    fn geometric_checks_use_up_the_budget() {
+        const CENTERS: u64 = 50;
+        const TRIPLETS: u64 = CENTERS * (CENTERS - 1) * (CENTERS - 2) / 6;
+
+        for (budget, left) in [(TRIPLETS + 10, 10), (100, 0)] {
+            let mut centers: Vec<_> = (0..CENTERS as i32)
+                .map(|i| qr_finder_center {
+                    pos: [(i * 9) << QR_FINDER_SUBPREC, 4 << QR_FINDER_SUBPREC],
+                    ..Default::default()
+                })
+                .collect();
+            let mut reader = QrReader {
+                budget: SearchBudget(budget),
+                ..Default::default()
+            };
+            reader.match_centers(
+                &mut qr_code_data_list::default(),
+                &mut centers,
+                0,
+                &[0; 450 * 9],
+                450,
+                9,
+                &mut Vec::new(),
+            );
+            assert_eq!(reader.budget.0, left);
+        }
     }
 
     /// Both homography builders take four image corners and form cofactors

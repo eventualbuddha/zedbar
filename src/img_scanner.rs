@@ -136,7 +136,7 @@ pub(crate) struct ImageScanner {
 
     /// QR Code 2D reader
     #[cfg(feature = "qrcode")]
-    qr: QrReader,
+    pub(crate) qr: QrReader,
     /// SQ Code 2D reader
     #[cfg(feature = "sqcode")]
     sq: SqReader,
@@ -776,6 +776,27 @@ impl ImageScanner {
 
     pub(crate) fn get_modifiers(&self) -> u32 {
         self.modifiers
+    }
+
+    /// Makes the images scanned until `end_qr_regions` share one QR search budget.
+    pub(crate) fn begin_qr_regions(&mut self) {
+        #[cfg(feature = "qrcode")]
+        self.qr.begin_regions();
+    }
+
+    /// Ends the sharing started by `begin_qr_regions`.
+    pub(crate) fn end_qr_regions(&mut self) {
+        #[cfg(feature = "qrcode")]
+        self.qr.end_regions();
+    }
+
+    /// Moves on to the next region. Returns `false` if the shared budget is
+    /// used up.
+    pub(crate) fn next_qr_region(&mut self) -> bool {
+        #[cfg(feature = "qrcode")]
+        return self.qr.next_region();
+        #[cfg(not(feature = "qrcode"))]
+        true
     }
 
     /// Scans an image for barcodes, with optional inverted image retry.
