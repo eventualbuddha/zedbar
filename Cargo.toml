@@ -49,7 +49,7 @@ required-features = ["image", "clap"]
 [dev-dependencies]
 proptest = "1.4"
 qrcode = "0.14"
-rqrr = "0.10"
+rqrr = "0.11"
 reed-solomon = "0.2.1"
 encoding_rs = "0.8.33"
 rand = "0.10"
