@@ -63,39 +63,12 @@ impl ImageData {
         let total_pixels = new_width.checked_mul(new_height)?;
         let mut data = vec![0u8; total_pixels as usize];
 
-        let w = self.width as usize;
-        let h = self.height as usize;
-        let nw = new_width as usize;
-
-        for ny in 0..new_height as usize {
-            for nx in 0..nw {
-                // Map back to source coordinates with sub-pixel precision
-                // We use (ny + 0.5) / scale - 0.5 to center the mapping
-                let sy_f = (ny as f32 + 0.5) / scale as f32 - 0.5;
-                let sx_f = (nx as f32 + 0.5) / scale as f32 - 0.5;
-
-                let sy0 = sy_f.floor().max(0.0) as usize;
-                let sx0 = sx_f.floor().max(0.0) as usize;
-                let sy1 = (sy0 + 1).min(h - 1);
-                let sx1 = (sx0 + 1).min(w - 1);
-
-                // Clamp interpolation weights to [0, 1] to avoid artifacts at borders
-                let fy = (sy_f - sy0 as f32).clamp(0.0, 1.0);
-                let fx = (sx_f - sx0 as f32).clamp(0.0, 1.0);
-
-                // Bilinear interpolation
-                let p00 = self.data[sy0 * w + sx0] as f32;
-                let p10 = self.data[sy0 * w + sx1] as f32;
-                let p01 = self.data[sy1 * w + sx0] as f32;
-                let p11 = self.data[sy1 * w + sx1] as f32;
-
-                let value = p00 * (1.0 - fx) * (1.0 - fy)
-                    + p10 * fx * (1.0 - fy)
-                    + p01 * (1.0 - fx) * fy
-                    + p11 * fx * fy;
-
-                data[ny * nw + nx] = value.round().clamp(0.0, 255.0) as u8;
-            }
+        // Constant factors let the compiler replace the division by the area.
+        match scale {
+            2 => self.interpolate(2, &mut data),
+            4 => self.interpolate(4, &mut data),
+            6 => self.interpolate(6, &mut data),
+            _ => self.interpolate(scale as usize, &mut data),
         }
 
         Some(Self {
@@ -103,6 +76,51 @@ impl ImageData {
             height: new_height,
             data,
         })
+    }
+
+    /// Fills `data` with the image enlarged by `scale`, rounding to nearest.
+    #[inline(always)]
+    fn interpolate(&self, scale: usize, data: &mut [u8]) {
+        let w = self.width as usize;
+        let h = self.height as usize;
+
+        // Pixel centers line up, so output pixel `n` lies at
+        // `(2n + 1 - scale) / one` in the source. Returns the source pixels on
+        // either side and the weight of the second, out of `one`.
+        let one = 2 * scale;
+        let position = |n: usize, len: usize| {
+            let p = (2 * n + 1).saturating_sub(scale);
+            (p / one, (p / one + 1).min(len - 1), (p % one) as u64)
+        };
+        let one_weight = one as u64;
+        let area = one_weight * one_weight;
+
+        let columns: Vec<_> = (0..w * scale).map(|x| position(x, w)).collect();
+        let stretch = |y: usize, out: &mut Vec<u64>| {
+            let row = &self.data[y * w..(y + 1) * w];
+            out.clear();
+            out.extend(columns.iter().map(|&(left, right, weight)| {
+                row[left] as u64 * (one_weight - weight) + row[right] as u64 * weight
+            }));
+        };
+
+        // The source rows around the current output row, stretched to full width.
+        let (mut above, mut below) = (Vec::new(), Vec::new());
+        stretch(0, &mut above);
+        stretch(1.min(h - 1), &mut below);
+        let mut current = 0;
+
+        for (y, out) in data.chunks_exact_mut(w * scale).enumerate() {
+            let (top, bottom, weight) = position(y, h);
+            if top != current {
+                std::mem::swap(&mut above, &mut below);
+                stretch(bottom, &mut below);
+                current = top;
+            }
+            for ((o, &a), &b) in out.iter_mut().zip(&above).zip(&below) {
+                *o = ((a * (one_weight - weight) + b * weight + area / 2) / area) as u8;
+            }
+        }
     }
 
     /// Downscales the image by an integer factor with a box filter twice
@@ -202,5 +220,28 @@ impl ImageData {
             height: self.height,
             data,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upscale_interpolates_and_clamps_at_the_edges() {
+        let image = ImageData {
+            width: 2,
+            height: 2,
+            data: vec![10, 20, 30, 40],
+        };
+        let upscaled = image.upscale(2).unwrap();
+        assert_eq!((upscaled.width, upscaled.height), (4, 4));
+        #[rustfmt::skip]
+        assert_eq!(upscaled.data, [
+            10, 13, 18, 20,
+            15, 18, 23, 25,
+            25, 28, 33, 35,
+            30, 33, 38, 40,
+        ]);
     }
 }
