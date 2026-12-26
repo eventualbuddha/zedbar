@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.8.0](https://github.com/eventualbuddha/zedbar/compare/v0.7.1...v0.8.0) (2026-12-26)
+
+
+### Features
+
+* **qrcode:** report the version, error correction, modes and ECI of a QR code ([f80a3b3](https://github.com/eventualbuddha/zedbar/commit/f80a3b3e600d8f48d9a86e2c4c8dd5b06b50289a))
+
+
+### Bug Fixes
+
+* **qrcode:** give every missing structured-append code a placeholder ([5e46d2c](https://github.com/eventualbuddha/zedbar/commit/5e46d2c8147518a6895da99bf67ac93e6619c446))
+
+
+### Performance Improvements
+
+* **scanner:** retry undecoded regions about 40% faster ([d30e1ab](https://github.com/eventualbuddha/zedbar/commit/d30e1abe3f28fe0548c2691c19b34c3739593e09))
+
 ## [0.7.1](https://github.com/eventualbuddha/zedbar/compare/v0.7.0...v0.7.1) (2026-12-26)
 
 
