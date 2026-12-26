@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.7.1](https://github.com/eventualbuddha/zedbar/compare/v0.7.0...v0.7.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* **qrcode:** prefer valid UTF-8 over Big5 when guessing a charset ([a5fa971](https://github.com/eventualbuddha/zedbar/commit/a5fa97166aad4efbc6ec86984cac5adcdf525f89))
+
+
+### Performance Improvements
+
+* **qrcode:** keep small, cluttered images from taking seconds to scan ([f5682c2](https://github.com/eventualbuddha/zedbar/commit/f5682c2adf44de532dcf4f28d57912efba200884))
+* **scanner:** scan 10-45% faster by not hashing on every edge ([3d12d80](https://github.com/eventualbuddha/zedbar/commit/3d12d80c700556a0cd3695326e42788cd0007792))
+
 ## [0.7.0](https://github.com/eventualbuddha/zedbar/compare/v0.6.0...v0.7.0) (2026-10-02)
 
 
