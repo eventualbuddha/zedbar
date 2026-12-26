@@ -2041,32 +2041,81 @@ impl SubpixelBBox {
     /// finder-line clusters that likely belong to the same QR code.
     ///
     /// Two bboxes merge when they are within `PROX_FACTOR * max_dim` of each
-    /// other on both axes, where `max_dim` is the largest side among the two
-    /// boxes. The factor is tuned so that the three finder-pattern clusters
+    /// other on both axes, where `max_dim` is the smaller of the two boxes'
+    /// max-side. The factor is tuned so that the three finder-pattern clusters
     /// of a single QR (separated by ~7 module widths) always merge, while
     /// clusters from different QR codes stay apart.
-    ///
-    /// Note that this is O(boxes^3) in the worst case, so a different algorithm
-    /// ought to be considered if the number of boxes becomes non-trivial.
-    fn merge_nearby_bboxes(mut boxes: Vec<Self>) -> Vec<Self> {
+    fn merge_nearby_bboxes(boxes: Vec<Self>) -> Vec<Self> {
         const PROX_FACTOR: i32 = 16;
+        const FLOOR: i32 = 8 << QR_FINDER_SUBPREC;
+        // Safety cap for adversarial inputs where thousands of boxes share the
+        // same x-coordinate; normal and cluttered pages finish far below this.
+        const MAX_CHECKS: usize = 2_000_000;
+
+        if boxes.len() <= 1 {
+            return boxes;
+        }
+
+        let reach = |b: &Self| {
+            b.width()
+                .max(b.height())
+                .saturating_mul(PROX_FACTOR)
+                .max(FLOOR)
+        };
+
+        // Sorting by `min_x` lets each box stop scanning once `other.min_x`
+        // exceeds `self.max_x + reach(self)`. Merging `j > i` into `i` never
+        // changes `boxes[i].min_x`, so the sort order stays valid across sweeps.
+        // Carry the original index so the returned order matches the input's
+        // spatial order (used by `truncate(MAX_FAIL_REGIONS)` and `retry_regions`).
+        let mut items: Vec<(usize, Self)> = boxes.into_iter().enumerate().collect();
+        items.sort_unstable_by_key(|(_, b)| b.min_x);
+        let mut checks = 0usize;
+
         loop {
             let mut merged_any = false;
-            'outer: for i in 0..boxes.len() {
-                for j in (i + 1)..boxes.len() {
-                    if boxes[i].is_close_to(&boxes[j], PROX_FACTOR) {
-                        boxes[i] = boxes[i].union(&boxes[j]);
-                        boxes.swap_remove(j);
+            let mut alive = vec![true; items.len()];
+            'sweep: for i in 0..items.len() {
+                if !alive[i] {
+                    continue;
+                }
+                let mut x_limit = items[i].1.max_x.saturating_add(reach(&items[i].1));
+                for j in (i + 1)..items.len() {
+                    if items[j].1.min_x > x_limit {
+                        break;
+                    }
+                    checks += 1;
+                    if checks > MAX_CHECKS {
+                        merged_any = false;
+                        break 'sweep;
+                    }
+                    if !alive[j] {
+                        continue;
+                    }
+                    if items[i].1.is_close_to(&items[j].1, PROX_FACTOR) {
+                        let merged_box = items[i].1.union(&items[j].1);
+                        items[i].0 = items[i].0.min(items[j].0);
+                        items[i].1 = merged_box;
+                        alive[j] = false;
+                        x_limit = items[i].1.max_x.saturating_add(reach(&items[i].1));
                         merged_any = true;
-                        break 'outer;
                     }
                 }
             }
-            if !merged_any {
+            if merged_any {
+                // Compact dead entries before the next sweep so later passes do
+                // not re-scan merged suffixes.
+                let mut keep = alive.into_iter();
+                items.retain(|_| keep.next().unwrap_or(false));
+            } else {
+                let mut keep = alive.into_iter();
+                items.retain(|_| keep.next().unwrap_or(false));
                 break;
             }
         }
-        boxes
+
+        items.sort_unstable_by_key(|(orig_idx, _)| *orig_idx);
+        items.into_iter().map(|(_, b)| b).collect()
     }
 
     /// Gets the width of this bbox, or 0 if `min_x` is greater than `max_x`.
@@ -2203,6 +2252,81 @@ pub(crate) fn qr_finder_find_crossings(
     // Right now we are relying on a sufficient border around the finder patterns
     // to prevent false positives.
 
+    // Bucket vertical clusters by y-cell and horizontal clusters by x-cell so
+    // each crossing lookup constrains both coordinates: a point-in-cell lookup
+    // narrows the perpendicular axis, and binary search narrows the span axis.
+    // Lines spanning more than `MAX_LINE_CELLS` fine cells fall into a coarser
+    // 2D cell tier (up to 32,768 px), and anything even longer goes into a
+    // budget-bounded fallback list so no layout can trigger O(H*V) scans.
+    const CELL_SHIFT: i32 = 6 + QR_FINDER_SUBPREC; // 64 px in subpixel coords
+    const COARSE_CELL_SHIFT: i32 = 10 + QR_FINDER_SUBPREC; // 1024 px in subpixel coords
+    const MAX_LINE_CELLS: i64 = 32;
+    const MAX_OVERFLOW_VISITS: usize = 262_144;
+
+    let mut v_cells: Vec<(i32, i32, usize)> = Vec::with_capacity(nvclusters * 2);
+    let mut v_coarse: Vec<(i32, i32, usize)> = Vec::new();
+    let mut v_overflow: Vec<(i32, usize)> = Vec::new();
+    for j in 0..nvclusters {
+        let mid = vclustered.cluster(j).line_indices.len() >> 1;
+        let b = vclustered.cluster_line(j, mid);
+        if b.len <= 0 {
+            continue;
+        }
+        let y0 = b.pos[1] >> CELL_SHIFT;
+        let y1 = b.pos[1].saturating_add(b.len - 1) >> CELL_SHIFT;
+        if (y1 as i64 - y0 as i64) < MAX_LINE_CELLS {
+            for cell in y0..=y1 {
+                v_cells.push((cell, b.pos[0], j));
+            }
+        } else {
+            let cy0 = b.pos[1] >> COARSE_CELL_SHIFT;
+            let cy1 = b.pos[1].saturating_add(b.len - 1) >> COARSE_CELL_SHIFT;
+            if (cy1 as i64 - cy0 as i64) < MAX_LINE_CELLS {
+                for cell in cy0..=cy1 {
+                    v_coarse.push((cell, b.pos[0], j));
+                }
+            } else {
+                v_overflow.push((b.pos[0], j));
+            }
+        }
+    }
+    v_cells.sort_unstable();
+    v_coarse.sort_unstable();
+    v_overflow.sort_unstable();
+
+    let mut h_cells: Vec<(i32, i32, usize)> = Vec::with_capacity(nhclusters * 2);
+    let mut h_coarse: Vec<(i32, i32, usize)> = Vec::new();
+    let mut h_overflow: Vec<(i32, usize)> = Vec::new();
+    for j in 0..nhclusters {
+        let mid = hclustered.cluster(j).line_indices.len() >> 1;
+        let a = hclustered.cluster_line(j, mid);
+        if a.len <= 0 {
+            continue;
+        }
+        let x0 = a.pos[0] >> CELL_SHIFT;
+        let x1 = a.pos[0].saturating_add(a.len - 1) >> CELL_SHIFT;
+        if (x1 as i64 - x0 as i64) < MAX_LINE_CELLS {
+            for cell in x0..=x1 {
+                h_cells.push((cell, a.pos[1], j));
+            }
+        } else {
+            let cx0 = a.pos[0] >> COARSE_CELL_SHIFT;
+            let cx1 = a.pos[0].saturating_add(a.len - 1) >> COARSE_CELL_SHIFT;
+            if (cx1 as i64 - cx0 as i64) < MAX_LINE_CELLS {
+                for cell in cx0..=cx1 {
+                    h_coarse.push((cell, a.pos[1], j));
+                }
+            } else {
+                h_overflow.push((a.pos[1], j));
+            }
+        }
+    }
+    h_cells.sort_unstable();
+    h_coarse.sort_unstable();
+    h_overflow.sort_unstable();
+
+    let mut overflow_visits = 0usize;
+
     for i in 0..nhclusters {
         if hmark[i] != 0 {
             continue;
@@ -2215,26 +2339,56 @@ pub(crate) fn qr_finder_find_crossings(
         let mut vneighbor_indices = vec![];
 
         // Find vertical clusters that cross this horizontal cluster
-        for (j, vj) in vmark.iter_mut().enumerate() {
-            if *vj != 0 {
-                continue;
-            }
+        let x_start = a.pos[0];
+        let x_end = a.pos[0].saturating_add(a.len);
+        let y_cell = a.pos[1] >> CELL_SHIFT;
+        let y_coarse = a.pos[1] >> COARSE_CELL_SHIFT;
 
-            // Get the middle line from this vertical cluster
+        let mut visit_v = |j: usize| {
+            if vmark[j] != 0 {
+                return;
+            }
             let v_mid_idx = vclustered.cluster(j).line_indices.len() >> 1;
             let b = vclustered.cluster_line(j, v_mid_idx);
-
             if qr_finder_lines_are_crossing(a, b) {
-                *vj = 1;
+                vmark[j] = 1;
                 y += (b.pos[1] << 1) + b.len;
                 if b.boffs > 0 && b.eoffs > 0 {
                     y += b.eoffs - b.boffs;
                 }
                 vneighbor_indices.push(j);
             }
+        };
+
+        let vc_start = v_cells.partition_point(|&(c, vx, _)| (c, vx) < (y_cell, x_start));
+        for &(c, vx, j) in &v_cells[vc_start..] {
+            if c != y_cell || vx >= x_end {
+                break;
+            }
+            visit_v(j);
+        }
+        if !v_coarse.is_empty() {
+            let vcc_start = v_coarse.partition_point(|&(c, vx, _)| (c, vx) < (y_coarse, x_start));
+            for &(c, vx, j) in &v_coarse[vcc_start..] {
+                if c != y_coarse || vx >= x_end {
+                    break;
+                }
+                visit_v(j);
+            }
+        }
+        if !v_overflow.is_empty() && overflow_visits < MAX_OVERFLOW_VISITS {
+            let vo_start = v_overflow.partition_point(|&(vx, _)| vx < x_start);
+            for &(vx, j) in &v_overflow[vo_start..] {
+                if vx >= x_end || overflow_visits >= MAX_OVERFLOW_VISITS {
+                    break;
+                }
+                overflow_visits += 1;
+                visit_v(j);
+            }
         }
 
         if !vneighbor_indices.is_empty() {
+            vneighbor_indices.sort_unstable();
             let mut x = (a.pos[0] << 1) + a.len;
             if a.boffs > 0 && a.eoffs > 0 {
                 x += a.eoffs - a.boffs;
@@ -2250,23 +2404,55 @@ pub(crate) fn qr_finder_find_crossings(
             let b = vclustered.cluster_line(vneighbor_indices[j_mid], v_mid_line_idx);
 
             // Find additional horizontal clusters that cross the vertical clusters
-            for (j, hj) in hmark.iter_mut().enumerate().take(nhclusters).skip(i + 1) {
-                if *hj != 0 {
-                    continue;
-                }
+            let y_start = b.pos[1];
+            let y_end = b.pos[1].saturating_add(b.len);
+            let x_cell = b.pos[0] >> CELL_SHIFT;
+            let x_coarse = b.pos[0] >> COARSE_CELL_SHIFT;
 
+            let mut visit_h = |j: usize| {
+                if j <= i || hmark[j] != 0 {
+                    return;
+                }
                 let h_mid_idx = hclustered.cluster(j).line_indices.len() >> 1;
                 let a = hclustered.cluster_line(j, h_mid_idx);
-
                 if qr_finder_lines_are_crossing(a, b) {
-                    *hj = 1;
+                    hmark[j] = 1;
                     x += (a.pos[0] << 1) + a.len;
                     if a.boffs > 0 && a.eoffs > 0 {
                         x += a.eoffs - a.boffs;
                     }
                     hneighbor_indices.push(j);
                 }
+            };
+
+            let hc_start = h_cells.partition_point(|&(c, hy, _)| (c, hy) < (x_cell, y_start));
+            for &(c, hy, j) in &h_cells[hc_start..] {
+                if c != x_cell || hy >= y_end {
+                    break;
+                }
+                visit_h(j);
             }
+            if !h_coarse.is_empty() {
+                let hcc_start =
+                    h_coarse.partition_point(|&(c, hy, _)| (c, hy) < (x_coarse, y_start));
+                for &(c, hy, j) in &h_coarse[hcc_start..] {
+                    if c != x_coarse || hy >= y_end {
+                        break;
+                    }
+                    visit_h(j);
+                }
+            }
+            if !h_overflow.is_empty() && overflow_visits < MAX_OVERFLOW_VISITS {
+                let ho_start = h_overflow.partition_point(|&(hy, _)| hy < y_start);
+                for &(hy, j) in &h_overflow[ho_start..] {
+                    if hy >= y_end || overflow_visits >= MAX_OVERFLOW_VISITS {
+                        break;
+                    }
+                    overflow_visits += 1;
+                    visit_h(j);
+                }
+            }
+            hneighbor_indices.sort_unstable();
 
             centers.push(qr_finder_center {
                 pos: [
@@ -4391,6 +4577,29 @@ impl QrReader {
             .collect()
     }
 
+    /// Build cluster-derived failure regions lazily, falling back to `raw_bbox`
+    /// when too few clusters survive, and cap to `MAX_FAIL_REGIONS`.
+    fn cluster_fail_regions(
+        hclustered: &ClusteredLines,
+        vclustered: &ClusteredLines,
+        raw_bbox: Option<BBox>,
+    ) -> Vec<BBox> {
+        let mut fail_regions = Self::finder_line_regions(hclustered, vclustered);
+        let total_clusters = hclustered.cluster_count() + vclustered.cluster_count();
+        if total_clusters < 3
+            && let Some(bb) = raw_bbox
+            && !fail_regions.contains(&bb)
+        {
+            fail_regions.push(bb);
+        } else if fail_regions.is_empty()
+            && let Some(bb) = raw_bbox
+        {
+            fail_regions.push(bb);
+        }
+        fail_regions.truncate(MAX_FAIL_REGIONS);
+        fail_regions
+    }
+
     /// Fallback bounding box over ALL raw finder lines in O(n) time.
     ///
     /// Only used when clustering produces no usable clusters. On noisy
@@ -4957,24 +5166,7 @@ impl QrReader {
         let raw_bbox = self.raw_finder_line_bbox();
 
         let (hclustered, vclustered) = self.cluster_finder_lines();
-        let mut fail_regions = Self::finder_line_regions(&hclustered, &vclustered);
-
-        // When too few clusters survive the density filter (e.g. clean images
-        // where only one finder pattern was detected cleanly), add the raw
-        // finder-line bbox as an additional candidate. This preserves the
-        // previous behavior for single-QR images while still keeping the
-        // tight per-cluster regions as the primary candidates.
         let total_clusters = hclustered.cluster_count() + vclustered.cluster_count();
-        if total_clusters < 3
-            && let Some(bb) = raw_bbox
-            && !fail_regions.contains(&bb)
-        {
-            fail_regions.push(bb);
-        } else if fail_regions.is_empty()
-            && let Some(bb) = raw_bbox
-        {
-            fail_regions.push(bb);
-        }
 
         let mut centers = if hclustered.cluster_count() >= 2 && vclustered.cluster_count() >= 2 {
             qr_finder_find_crossings(&hclustered, &vclustered)
@@ -4982,18 +5174,16 @@ impl QrReader {
             Vec::new()
         };
 
-        // Bound the cluster-derived candidates here rather than at the returns
-        // below: this early exit is itself a return path, and it is the one a
-        // cluttered image without three crossings takes.
-        fail_regions.truncate(MAX_FAIL_REGIONS);
-
         // Each center consumes at least one cluster per axis. Recovery needs
         // another cluster from the damaged finder, so fewer than five total
         // clusters rules it out when there are two centers. Five or more is
         // only a necessary condition: a center can consume multiple clusters.
         let can_recover = centers.len() == 2 && total_clusters >= 5;
         if centers.len() < 3 && !can_recover {
-            return (vec![], fail_regions);
+            return (
+                vec![],
+                Self::cluster_fail_regions(&hclustered, &vclustered, raw_bbox),
+            );
         }
 
         self.budget = match self.region_budget {
@@ -5002,7 +5192,10 @@ impl QrReader {
         };
         let granted = self.budget.0;
         if granted == 0 {
-            return (vec![], fail_regions);
+            return (
+                vec![],
+                Self::cluster_fail_regions(&hclustered, &vclustered, raw_bbox),
+            );
         }
 
         let bin = binarize(&img.data, img.width as usize, img.height as usize);
@@ -5078,12 +5271,10 @@ impl QrReader {
             // the actual QR location. Fall back to the looser cluster
             // regions only when no such triplet survived (e.g. when the
             // detected centers didn't even pass the right-isosceles filter).
-            // Both candidate lists are already bounded by MAX_FAIL_REGIONS:
-            // the per-triplet one as it is built, the cluster one above.
             let regions = if !triplet_fail_regions.is_empty() {
                 triplet_fail_regions
             } else {
-                fail_regions
+                Self::cluster_fail_regions(&hclustered, &vclustered, raw_bbox)
             };
             debug_assert!(regions.len() <= MAX_FAIL_REGIONS);
             (vec![], regions)
@@ -6896,6 +7087,90 @@ mod tests {
                     (distance < limit).then_some((bits, distance)),
                 );
             }
+        }
+    }
+
+    #[test]
+    fn merge_nearby_bboxes_merges_cluster_behind_many_isolated_boxes() {
+        let mut boxes: Vec<SubpixelBBox> = (0..200)
+            .map(|i| px_bbox((i % 20) * 500, (i / 20) * 500, 4, 4))
+            .collect();
+        // 60 nearby boxes at the end that should collapse into one region.
+        for i in 0..60 {
+            boxes.push(px_bbox(20_000 + (i % 10) * 6, 20_000 + (i / 10) * 6, 4, 4));
+        }
+        let merged = SubpixelBBox::merge_nearby_bboxes(boxes);
+        assert_eq!(merged.len(), 201);
+    }
+
+    #[test]
+    fn merge_nearby_bboxes_preserves_small_qr_among_many_clutter_boxes() {
+        let mut boxes: Vec<SubpixelBBox> = (0..350)
+            .map(|i| px_bbox(1_000 + (i % 25) * 800, 1_000 + (i / 25) * 800, 14, 12))
+            .collect();
+        // Three small finder clusters of a single QR at the top-left.
+        boxes.push(px_bbox(10, 10, 4, 4));
+        boxes.push(px_bbox(40, 10, 4, 4));
+        boxes.push(px_bbox(10, 40, 4, 4));
+
+        let merged = SubpixelBBox::merge_nearby_bboxes(boxes);
+        assert_eq!(merged.len(), 351);
+        assert!(merged.iter().any(|b| {
+            (b.min_x >> QR_FINDER_SUBPREC) == 10
+                && (b.min_y >> QR_FINDER_SUBPREC) == 10
+                && (b.max_x >> QR_FINDER_SUBPREC) == 44
+                && (b.max_y >> QR_FINDER_SUBPREC) == 44
+        }));
+    }
+
+    #[test]
+    fn find_crossings_handles_column_and_row_aligned_clusters() {
+        let make_line = |x: i32, y: i32, len: i32| QrFinderLine {
+            pos: [x << QR_FINDER_SUBPREC, y << QR_FINDER_SUBPREC],
+            len: len << QR_FINDER_SUBPREC,
+            boffs: 2 << QR_FINDER_SUBPREC,
+            eoffs: 2 << QR_FINDER_SUBPREC,
+        };
+
+        for (column_aligned, len, step) in [
+            (true, 8, 20),
+            (false, 8, 20),
+            (true, 2_500, 3_000),
+            (false, 2_500, 3_000),
+        ] {
+            let mut hlines = Vec::new();
+            let mut vlines = Vec::new();
+            let mut hclusters = Vec::new();
+            let mut vclusters = Vec::new();
+
+            for i in 0..2_000 {
+                let (x, y) = if column_aligned {
+                    (20, i * step)
+                } else {
+                    (i * step, 20)
+                };
+                let idx = hlines.len();
+                hlines.push(make_line(x, y + len / 2, len));
+                hclusters.push(Cluster {
+                    line_indices: vec![idx],
+                });
+                vlines.push(make_line(x + len / 2, y, len));
+                vclusters.push(Cluster {
+                    line_indices: vec![idx],
+                });
+            }
+
+            let hclustered = ClusteredLines {
+                lines: hlines,
+                clusters: hclusters,
+            };
+            let vclustered = ClusteredLines {
+                lines: vlines,
+                clusters: vclusters,
+            };
+
+            let centers = qr_finder_find_crossings(&hclustered, &vclustered);
+            assert_eq!(centers.len(), 2_000);
         }
     }
 }
