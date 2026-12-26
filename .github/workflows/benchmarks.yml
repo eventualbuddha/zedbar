@@ -6,11 +6,17 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: benchmarks-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 jobs:
-  # Reports instruction counts against the base branch in the job summary. Like
-  # coverage, it does not gate the build.
+  # Reports instruction counts against the base branch. Like coverage, it does
+  # not gate the build.
   compare:
     runs-on: ubuntu-latest
+    outputs:
+      summary: ${{ steps.compare.outputs.summary }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
@@ -26,15 +32,46 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Compare with the base branch
+        id: compare
         # Unlike the default, this sets `pipefail`.
         shell: bash
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           scripts/bench-compare.sh "$BASE_SHA" | tee benchmarks.txt
+          scripts/bench-summary.sh < benchmarks.txt > summary.md
+          cat summary.md >> "$GITHUB_STEP_SUMMARY"
           {
-            echo '## Instruction counts (new|base)'
-            echo '```'
-            grep -E '^scan|Instructions' benchmarks.txt
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+            echo 'summary<<END_OF_SUMMARY'
+            cat summary.md
+            echo 'END_OF_SUMMARY'
+          } >> "$GITHUB_OUTPUT"
+
+  # A separate job, so that the one that builds code never holds a token that
+  # can write.
+  comment:
+    needs: compare
+    # Pull requests from forks and Dependabot only get a read-only token.
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Post or update the comment
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          SUMMARY: ${{ needs.compare.outputs.summary }}
+        run: |
+          marker='<!-- instruction-counts -->'
+          printf '%s\n%s\n\n<sub>Measured at %s.</sub>\n' "$marker" "$SUMMARY" "$HEAD_SHA" > comment.md
+          id=$(gh api "repos/$GH_REPO/issues/$PR/comments" --paginate \
+            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | .id" | sed -n 1p)
+          if [[ -n $id ]]; then
+            gh api -X PATCH "repos/$GH_REPO/issues/comments/$id" -F body=@comment.md --silent
+          else
+            gh api "repos/$GH_REPO/issues/$PR/comments" -F body=@comment.md --silent
+          fi
