@@ -49,13 +49,14 @@ useful for spotting whole functions or error paths that no test reaches.
 
 ## Benchmarks
 
-Every pull request gets a comparison of instruction counts against its base in
-the summary of the `Benchmarks` workflow. Counts barely vary between runs of the
-same code, unlike timings, so small changes show up. To run it locally, install
-[Valgrind][valgrind] and pass the revision to compare with:
+Every pull request gets a comment comparing its instruction counts with its
+base's; for one from a fork, see the summary of the `Benchmarks` workflow
+instead. Counts barely vary between runs of the same code, unlike timings, so
+small changes show up. To run it locally, install [Valgrind][valgrind] and pass
+the revision to compare with:
 
 ```sh
-scripts/bench-compare.sh origin/main
+scripts/bench-compare.sh origin/main | scripts/bench-summary.sh
 ```
 
 `cargo bench` compares wall-clock time with other libraries instead; see
