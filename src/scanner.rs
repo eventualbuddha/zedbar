@@ -360,22 +360,18 @@ impl Scanner {
         ScanResult::new(symbols, finder_regions)
     }
 
-    /// Scan a derived image and keep the QR and SQ codes it yields, with
+    /// Scan a derived image and add the QR and SQ codes it yields, with
     /// their coordinates carried back to the original frame. Returns whether
     /// it yielded any.
     ///
-    /// Only 2D symbols are kept: every retry is driven by QR finder patterns,
-    /// and a derived image carries no detail the linear decoders did not
-    /// already have at full resolution — only more scan lines across a
-    /// fragment of the image, which is how a short read happens. Interleaved
-    /// 2 of 5 is the clearest case: any even-length substring of one is
-    /// itself a valid symbol.
+    /// The linear decoders are left out: every retry is driven by QR finder
+    /// patterns, and a derived image carries no detail they did not already
+    /// have at full resolution — only more scan lines across a fragment of
+    /// the image, which is how a short read happens. Interleaved 2 of 5 is
+    /// the clearest case: any even-length substring of one is itself a valid
+    /// symbol.
     fn rescan(&mut self, derived: &mut Image, mapping: Mapping, symbols: &mut Vec<Symbol>) -> bool {
-        let (found, _) = self.scanner.scan_image(derived.as_mut_image());
-        let mut found: Vec<Symbol> = found
-            .into_iter()
-            .filter(|s| is_2d(s.symbol_type()))
-            .collect();
+        let (mut found, _) = self.scanner.scan_image_2d(derived.as_mut_image());
         if found.is_empty() {
             return false;
         }

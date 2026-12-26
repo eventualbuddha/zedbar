@@ -195,6 +195,9 @@ pub(crate) struct ImageScanner {
     #[cfg(feature = "qrcode")]
     last_qr_finder_regions: Vec<BBox>,
 
+    /// Whether the linear decoders see the edges, as they normally do.
+    decode_linear: bool,
+
     /// Type-safe scanner configuration
     scanner_config: ImageScannerConfig,
 }
@@ -257,6 +260,7 @@ impl Default for ImageScanner {
             syms: vec![],
             #[cfg(feature = "qrcode")]
             last_qr_finder_regions: Vec::new(),
+            decode_linear: true,
             scanner_config: ImageScannerConfig::default(),
         };
 
@@ -739,6 +743,35 @@ impl ImageScanner {
             }
         }
 
+        if self.decode_linear {
+            sym = self.decode_linear_width(sym);
+        }
+
+        self.idx = self.idx.wrapping_add(1);
+        self.type_ = sym;
+
+        if sym != SymbolType::None {
+            if self.lock != SymbolType::None
+                && sym > SymbolType::Partial
+                && sym != SymbolType::QrCode
+            {
+                // Only the holder can drop the lock: a completed symbol from
+                // one symbology must not release a lock another one holds.
+                self.release_lock(sym);
+            }
+
+            if sym > SymbolType::Partial {
+                self.symbol_handler();
+            }
+        }
+
+        sym
+    }
+
+    /// Runs the linear decoders on the newest width. Returns the last result
+    /// among them, or `sym` if there was none.
+    #[allow(unused_mut, reason = "no linear decoder may be compiled in")]
+    fn decode_linear_width(&mut self, mut sym: SymbolType) -> SymbolType {
         #[cfg(feature = "ean")]
         if self.ean.enable {
             let tmp = decode_ean(&mut *self);
@@ -792,24 +825,6 @@ impl ImageScanner {
             let tmp = decode_i25(self);
             if tmp > SymbolType::Partial {
                 sym = tmp;
-            }
-        }
-
-        self.idx = self.idx.wrapping_add(1);
-        self.type_ = sym;
-
-        if sym != SymbolType::None {
-            if self.lock != SymbolType::None
-                && sym > SymbolType::Partial
-                && sym != SymbolType::QrCode
-            {
-                // Only the holder can drop the lock: a completed symbol from
-                // one symbology must not release a lock another one holds.
-                self.release_lock(sym);
-            }
-
-            if sym > SymbolType::Partial {
-                self.symbol_handler();
             }
         }
 
@@ -868,6 +883,14 @@ impl ImageScanner {
         }
 
         (symbols, finder_regions)
+    }
+
+    /// Like `scan_image`, but looks only for 2D codes.
+    pub(crate) fn scan_image_2d(&mut self, img: &mut ImageData) -> (Vec<Symbol>, Vec<BBox>) {
+        self.decode_linear = false;
+        let result = self.scan_image(img);
+        self.decode_linear = true;
+        result
     }
 
     /// Handle QR code finder line detection
@@ -1307,6 +1330,57 @@ mod tests {
             is_second_differential_crossing(-1, 0),
             (-1 > 0) == (0 < 0),
             "the symmetric form wrongly accepts a falling-then-flat run"
+        );
+    }
+
+    /// Scans a Code 128 above a QR code with `scan_image`, `scan_image_2d` and
+    /// `scan_image` again, and returns the types each one found.
+    #[cfg(all(feature = "qrcode", feature = "code128"))]
+    fn scan_linear_above_qr(config: DecoderConfig, invert_qr: bool) -> [Vec<SymbolType>; 3] {
+        let open = |path| image::open(path).unwrap().into_luma8();
+        let linear = open("examples/test-code128-mixed.png");
+        let mut qr = open("examples/test-qr.png");
+        if invert_qr {
+            image::imageops::invert(&mut qr);
+        }
+        let width = linear.width().max(qr.width());
+        let height = linear.height() + qr.height();
+        let mut page = image::GrayImage::from_pixel(width, height, image::Luma([255]));
+        image::imageops::replace(&mut page, &linear, 0, 0);
+        image::imageops::replace(&mut page, &qr, 0, linear.height().into());
+        let mut page = crate::Image::from_gray(&page, width, height).unwrap();
+
+        let mut scanner = ImageScanner::with_config(config);
+        [false, true, false].map(|only_2d| {
+            let (symbols, _) = if only_2d {
+                scanner.scan_image_2d(page.as_mut_image())
+            } else {
+                scanner.scan_image(page.as_mut_image())
+            };
+            symbols.iter().map(Symbol::symbol_type).collect()
+        })
+    }
+
+    #[cfg(all(feature = "qrcode", feature = "code128"))]
+    #[test]
+    fn scan_image_2d_skips_linear_codes_for_that_scan_only() {
+        let both = vec![SymbolType::Code128, SymbolType::QrCode];
+        assert_eq!(
+            scan_linear_above_qr(DecoderConfig::all(), false),
+            [both.clone(), vec![SymbolType::QrCode], both]
+        );
+    }
+
+    /// The inverted image is only tried when nothing was found, so a linear
+    /// code hides an inverted QR code from `scan_image` but not from
+    /// `scan_image_2d`.
+    #[cfg(all(feature = "qrcode", feature = "code128"))]
+    #[test]
+    fn scan_image_2d_finds_an_inverted_code_beside_a_linear_one() {
+        let linear = vec![SymbolType::Code128];
+        assert_eq!(
+            scan_linear_above_qr(DecoderConfig::all().test_inverted(true), true),
+            [linear.clone(), vec![SymbolType::QrCode], linear]
         );
     }
 }
