@@ -57,13 +57,40 @@ const QR_FINDER_SUBPREC: i32 = 2;
 /// version 40 code differs from that of a version 39 code by at least 2.
 const QR_HOM_BITS: i32 = 14;
 
-/// The amount that the estimated version numbers are allowed to differ from the
-/// real version number and still be considered valid.
-const QR_SMALL_VERSION_SLACK: i32 = 1;
+/// How far estimated versions may be apart once the homography is fitted.
+fn small_version_slack(version: i32) -> i32 {
+    (version / 6).max(1)
+}
 
-/// Since cell phone cameras can have severe radial distortion, the estimated
-/// version for larger versions can be off by larger amounts.
-const QR_LARGE_VERSION_SLACK: i32 = 3;
+/// How far estimated versions may be apart, or from the version read from the
+/// image, given projective distortion and radial distortion from the lens.
+///
+/// A version is estimated from the size of a module, so the same error in that
+/// size moves a large version much further than a small one.
+fn large_version_slack(version: i32) -> i32 {
+    (version / 3).max(3)
+}
+
+/// Whether two versions are further apart than `slack` allows for the larger.
+fn versions_differ(a: i32, b: i32, slack: fn(i32) -> i32) -> bool {
+    (a - b).abs() > slack(a.max(b))
+}
+
+/// Picks a version from what the two version fields of a code read as, each
+/// given with the version estimated at that corner. A read of -1 is a failure.
+///
+/// A read far from its estimate must be a decoding error: so many bits were
+/// wrong that they came close to another valid version. If the two still
+/// conflict, the one further from its estimate is likelier to be an error.
+fn choose_version(fields: [(i32, i32); 2]) -> Option<i32> {
+    fields
+        .into_iter()
+        .filter(|&(read, estimate)| {
+            read >= 0 && !versions_differ(read, estimate, large_version_slack)
+        })
+        .min_by_key(|&(read, estimate)| (read - estimate).abs())
+        .map(|(read, _)| read)
+}
 
 /// Upper bound on the undecoded finder regions reported from one scan.
 ///
@@ -1535,7 +1562,7 @@ impl qr_finder {
         // If either falls significantly outside the valid range (1 to 40), reject the
         // configuration.
         let uversion = (_width.wrapping_sub(usize.wrapping_mul(8))) / (usize.wrapping_shl(2));
-        if !(1..=40 + QR_LARGE_VERSION_SLACK).contains(&uversion) {
+        if !(1..=40 + large_version_slack(40)).contains(&uversion) {
             return -1;
         }
 
@@ -1552,7 +1579,7 @@ impl qr_finder {
         }
 
         let vversion = (_height.wrapping_sub(vsize.wrapping_mul(8))) / (vsize.wrapping_shl(2));
-        if !(1..=40 + QR_LARGE_VERSION_SLACK).contains(&vversion) {
+        if !(1..=40 + large_version_slack(40)).contains(&vversion) {
             return -1;
         }
 
@@ -1562,7 +1589,7 @@ impl qr_finder {
         // This can happen, e.g., when we have multiple adjacent QR codes, and we've
         // picked two finder patterns from one and the third finder pattern from
         // another
-        if uversion.wrapping_sub(vversion).abs() > QR_LARGE_VERSION_SLACK {
+        if versions_differ(uversion, vversion, large_version_slack) {
             return -1;
         }
 
@@ -4815,7 +4842,6 @@ impl QrReader {
             let mut dl = qr_finder::default();
             let mut bbox: [qr_point; 4] = Default::default();
 
-            let ur_version: i32;
             let mut fmt_info: i32;
 
             // FIXME: stop cloning these values
@@ -4853,15 +4879,15 @@ impl QrReader {
 
             // If the estimated versions are significantly different, reject the
             // configuration
-            if (ur.eversion[1] - dl.eversion[0]).abs() > QR_LARGE_VERSION_SLACK {
+            if versions_differ(ur.eversion[1], dl.eversion[0], large_version_slack) {
                 continue;
             }
 
             ul.o = qr_aff_unproject(&aff, ul.center().pos[0], ul.center().pos[1]);
             ul.edge_pts_aff_classify(&aff);
             if ul.estimate_module_size_and_version(1 << res, 1 << res) < 0
-                || (ul.eversion[1] - ur.eversion[1]).abs() > QR_LARGE_VERSION_SLACK
-                || (ul.eversion[0] - dl.eversion[0]).abs() > QR_LARGE_VERSION_SLACK
+                || versions_differ(ul.eversion[1], ur.eversion[1], large_version_slack)
+                || versions_differ(ul.eversion[0], dl.eversion[0], large_version_slack)
             {
                 continue;
             }
@@ -4908,63 +4934,30 @@ impl QrReader {
             // If we have a small version (less than 7), there's no encoded version
             // information. If the estimated version on the two corners matches and is
             // sufficiently small, we assume this is the case.
-            if ur.eversion[1] == dl.eversion[0] && ur.eversion[1] < 7 {
-                ur_version = ur.eversion[1];
+            let ur_version = if ur.eversion[1] == dl.eversion[0] && ur.eversion[1] < 7 {
+                ur.eversion[1]
             } else {
                 // If the estimated versions are significantly different, reject the
                 // configuration
-                if (ur.eversion[1] - dl.eversion[0]).abs() > QR_LARGE_VERSION_SLACK {
+                if versions_differ(ur.eversion[1], dl.eversion[0], large_version_slack) {
                     continue;
                 }
 
                 // Otherwise we try to read the actual version data from the image.
-                // If the real version is not sufficiently close to our estimated version,
-                // then we assume there was an unrecoverable decoding error (so many bit
-                // errors we were within 3 errors of another valid code), and throw that
-                // value away.
-                // If no decoded version could be sufficiently close, we don't even try.
-                let ur_version_tmp = if ur.eversion[1] >= 7 - QR_LARGE_VERSION_SLACK {
-                    let ver = qr_finder_version_decode(&ur, &hom, img, _width, _height, 0);
-                    if (ver - ur.eversion[1]).abs() > QR_LARGE_VERSION_SLACK {
-                        -1
-                    } else {
-                        ver
-                    }
-                } else {
-                    -1
-                };
-
-                let dl_version_tmp = if dl.eversion[0] >= 7 - QR_LARGE_VERSION_SLACK {
-                    let ver = qr_finder_version_decode(&dl, &hom, img, _width, _height, 1);
-                    if (ver - dl.eversion[0]).abs() > QR_LARGE_VERSION_SLACK {
-                        -1
-                    } else {
-                        ver
-                    }
-                } else {
-                    -1
-                };
-
-                // If we got at least one valid version, or we got two and they match,
-                // then we found a valid configuration
-                if ur_version_tmp >= 0 {
-                    if dl_version_tmp >= 0 && dl_version_tmp != ur_version_tmp {
-                        continue;
-                    }
-                    ur_version = ur_version_tmp;
-                } else if dl_version_tmp < 0 {
-                    continue;
-                } else {
-                    ur_version = dl_version_tmp;
+                let ur_read = qr_finder_version_decode(&ur, &hom, img, _width, _height, 0);
+                let dl_read = qr_finder_version_decode(&dl, &hom, img, _width, _height, 1);
+                match choose_version([(ur_read, ur.eversion[1]), (dl_read, dl.eversion[0])]) {
+                    Some(version) => version,
+                    None => continue,
                 }
-            }
+            };
 
             ul.edge_pts_hom_classify(&hom);
             let width = ur.o[0] - dl.o[0];
             let height = dl.o[1] - ul.o[1];
             if ul.estimate_module_size_and_version(width, height) < 0
-                || (ul.eversion[1] - ur.eversion[1]).abs() > QR_SMALL_VERSION_SLACK
-                || (ul.eversion[0] - dl.eversion[0]).abs() > QR_SMALL_VERSION_SLACK
+                || versions_differ(ul.eversion[1], ur.eversion[1], small_version_slack)
+                || versions_differ(ul.eversion[0], dl.eversion[0], small_version_slack)
             {
                 continue;
             }
@@ -6485,6 +6478,25 @@ fn push_alnum_segment(sa_text: &mut Vec<u8>, data: &[u8], fnc1: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conflicting_versions_resolve_to_the_one_nearer_its_estimate() {
+        let cases = [
+            ([(25, 25), (25, 26)], Some(25)),
+            ([(25, 26), (28, 25)], Some(25)),
+            ([(28, 25), (25, 26)], Some(25)),
+            ([(24, 25), (26, 25)], Some(24)),
+            ([(-1, 25), (28, 25)], Some(28)),
+            ([(28, 25), (-1, 25)], Some(28)),
+            ([(7, 25), (28, 25)], Some(28)),
+            ([(7, 3), (7, 4)], Some(7)),
+            ([(7, 25), (-1, 25)], None),
+            ([(-1, 4), (-1, 4)], None),
+        ];
+        for (fields, expected) in cases {
+            assert_eq!(choose_version(fields), expected, "{fields:?}");
+        }
+    }
 
     #[test]
     fn center_retry_requires_a_new_center() {
