@@ -31,13 +31,20 @@ fn qr_only(name: &str) -> (Scanner, Image) {
     (Scanner::with_config(config), load(name))
 }
 
-fn qr_retries(name: &str) -> (Scanner, Image) {
-    let config = DecoderConfig::new()
-        .enable(QrCode)
+fn with_retries(config: DecoderConfig, name: &str) -> (Scanner, Image) {
+    let config = config
         .retry_undecoded_regions(true)
         .retry_downscaled(true)
         .retry_smoothed(true);
     (Scanner::with_config(config), load(name))
+}
+
+fn qr_retries(name: &str) -> (Scanner, Image) {
+    with_retries(DecoderConfig::new().enable(QrCode), name)
+}
+
+fn all_retries(name: &str) -> (Scanner, Image) {
+    with_retries(DecoderConfig::all(), name)
 }
 
 /// Finder patterns that never form a code, tiled `side` by `side` at one pixel
@@ -68,6 +75,7 @@ fn tiled_finders(side: usize) -> (Scanner, Image) {
 #[bench::qr_version_40(args = ("test-qr-version40.png"), setup = qr_only)]
 #[bench::retry_tiny_modules(args = ("qr-code-tiny-modules.png"), setup = qr_retries)]
 #[bench::retry_halftone(args = ("qr-code-halftone-print-small.jpg"), setup = qr_retries)]
+#[bench::retry_all_symbologies(args = ("qr-code-halftone-print-small.jpg"), setup = all_retries)]
 #[bench::qr_tiled_finders(args = (5), setup = tiled_finders)]
 fn scan((mut scanner, mut image): (Scanner, Image)) -> usize {
     black_box(scanner.scan(black_box(&mut image))).len()
