@@ -10,6 +10,7 @@ categories = ["computer-vision", "multimedia::images"]
 exclude = [
   "demo/",
   "benches/",
+  "scripts/",
   "npm/",
   "proptest-regressions/",
   "tests/",

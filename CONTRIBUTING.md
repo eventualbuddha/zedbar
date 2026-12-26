@@ -47,6 +47,22 @@ useful for spotting whole functions or error paths that no test reaches.
 [zint]: https://www.zint.org.uk/
 [llvm-cov]: https://github.com/taiki-e/cargo-llvm-cov
 
+## Benchmarks
+
+Every pull request gets a comparison of instruction counts against its base in
+the summary of the `Benchmarks` workflow. Counts barely vary between runs of the
+same code, unlike timings, so small changes show up. To run it locally, install
+[Valgrind][valgrind] and pass the revision to compare with:
+
+```sh
+scripts/bench-compare.sh origin/main
+```
+
+`cargo bench` compares wall-clock time with other libraries instead; see
+`benches/README.md`.
+
+[valgrind]: https://valgrind.org/
+
 ## Commit Message Format
 
 This project uses [Conventional Commits](https://www.conventionalcommits.org/) for automated releases via release-please.

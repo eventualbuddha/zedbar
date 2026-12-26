@@ -1,0 +1,40 @@
+name: Benchmarks
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  # Reports instruction counts against the base branch in the job summary. Like
+  # coverage, it does not gate the build.
+  compare:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Install Valgrind
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y valgrind
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Compare with the base branch
+        # Unlike the default, this sets `pipefail`.
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          scripts/bench-compare.sh "$BASE_SHA" | tee benchmarks.txt
+          {
+            echo '## Instruction counts (new|base)'
+            echo '```'
+            grep -E '^scan|Instructions' benchmarks.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
