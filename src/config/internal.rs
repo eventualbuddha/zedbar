@@ -5,7 +5,9 @@
 
 use super::DecoderConfig;
 use crate::SymbolType;
-use std::collections::HashMap;
+
+/// One slot per possible `SymbolType` discriminant, of which `Code128` is the largest.
+const SYMBOLOGY_SLOTS: usize = SymbolType::Code128 as usize + 1;
 
 /// Optimized internal storage for decoder configuration
 ///
@@ -13,15 +15,16 @@ use std::collections::HashMap;
 /// The configuration is immutable after creation for thread-safety.
 #[derive(Debug, Clone)]
 pub(crate) struct DecoderState {
-    /// Per-symbology configuration indexed by SymbolType
-    symbologies: HashMap<SymbolType, SymbologyConfig>,
+    /// Per-symbology configuration indexed by `SymbolType` discriminant. A flat
+    /// table because `is_enabled` runs several times per scanned edge.
+    symbologies: [SymbologyConfig; SYMBOLOGY_SLOTS],
 
     /// Scanner-level configuration
     pub(crate) scanner: ScannerConfig,
 }
 
 /// Configuration for a single symbology
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct SymbologyConfig {
     /// Is this symbology enabled?
     pub(crate) enabled: bool,
@@ -88,58 +91,19 @@ impl Default for DecoderState {
 
 impl From<&DecoderConfig> for DecoderState {
     fn from(config: &DecoderConfig) -> Self {
-        let mut symbologies = HashMap::new();
+        let mut symbologies = [SymbologyConfig::default(); SYMBOLOGY_SLOTS];
 
-        // Build configuration for each symbology
         for &sym in &config.enabled {
-            let mut sym_config = SymbologyConfig {
-                enabled: true,
-                ..Default::default()
-            };
-
-            // Set checksum config if present
-            if let Some(&(add, emit)) = config.checksum_flags.get(&sym) {
-                sym_config.checksum = ChecksumConfig {
-                    add_check: add,
-                    emit_check: emit,
-                };
-            }
-
-            // Set length limits if present
-            if let Some(&(min, max)) = config.length_limits.get(&sym) {
-                sym_config.length_limits = Some(LengthLimits { min, max });
-            }
-
-            symbologies.insert(sym, sym_config);
+            symbologies[sym as usize].enabled = true;
         }
-
-        // Also add disabled symbologies that have non-default config
-        for &sym in SymbolType::ALL.iter() {
-            if !config.enabled.contains(&sym) {
-                let mut sym_config = SymbologyConfig {
-                    enabled: false,
-                    ..Default::default()
-                };
-
-                let has_config = config.checksum_flags.contains_key(&sym)
-                    || config.length_limits.contains_key(&sym)
-                    || config.uncertainty.contains_key(&sym);
-
-                if has_config {
-                    if let Some(&(add, emit)) = config.checksum_flags.get(&sym) {
-                        sym_config.checksum = ChecksumConfig {
-                            add_check: add,
-                            emit_check: emit,
-                        };
-                    }
-
-                    if let Some(&(min, max)) = config.length_limits.get(&sym) {
-                        sym_config.length_limits = Some(LengthLimits { min, max });
-                    }
-
-                    symbologies.insert(sym, sym_config);
-                }
-            }
+        for (&sym, &(add_check, emit_check)) in &config.checksum_flags {
+            symbologies[sym as usize].checksum = ChecksumConfig {
+                add_check,
+                emit_check,
+            };
+        }
+        for (&sym, &(min, max)) in &config.length_limits {
+            symbologies[sym as usize].length_limits = Some(LengthLimits { min, max });
         }
 
         Self {
@@ -157,15 +121,12 @@ impl From<&DecoderConfig> for DecoderState {
 impl DecoderState {
     /// Check if a symbology is enabled
     pub(crate) fn is_enabled(&self, sym: SymbolType) -> bool {
-        self.symbologies
-            .get(&sym)
-            .map(|c| c.enabled)
-            .unwrap_or(false)
+        self.get(sym).enabled
     }
 
     /// Get configuration for a symbology
-    pub(crate) fn get(&self, sym: SymbolType) -> Option<&SymbologyConfig> {
-        self.symbologies.get(&sym)
+    pub(crate) fn get(&self, sym: SymbolType) -> &SymbologyConfig {
+        &self.symbologies[sym as usize]
     }
 
     /// Check if any EAN/UPC symbology is enabled
@@ -210,7 +171,7 @@ mod tests {
 
         let state: DecoderState = (&config).into();
 
-        let code39_config = state.get(SymbolType::Code39).unwrap();
+        let code39_config = state.get(SymbolType::Code39);
         assert!(code39_config.enabled);
         assert_eq!(
             code39_config.length_limits,
@@ -222,47 +183,16 @@ mod tests {
 
     #[test]
     fn test_ean_enabled() {
+        use crate::config::{Code39, Code128, Ean13};
+
         // Default config has EAN enabled
         let state = DecoderState::default();
         assert!(state.ean_enabled());
 
-        // Manually create state with only non-EAN symbologies enabled
-        let mut symbologies = std::collections::HashMap::new();
-        symbologies.insert(
-            SymbolType::Code39,
-            SymbologyConfig {
-                enabled: true,
-                ..Default::default()
-            },
-        );
-        symbologies.insert(
-            SymbolType::Code128,
-            SymbologyConfig {
-                enabled: true,
-                ..Default::default()
-            },
-        );
-
-        let state = DecoderState {
-            symbologies,
-            scanner: ScannerConfig::default(),
-        };
+        let state: DecoderState = (&DecoderConfig::new().enable(Code39).enable(Code128)).into();
         assert!(!state.ean_enabled());
 
-        // State with one EAN symbology enabled
-        let mut symbologies = std::collections::HashMap::new();
-        symbologies.insert(
-            SymbolType::Ean13,
-            SymbologyConfig {
-                enabled: true,
-                ..Default::default()
-            },
-        );
-
-        let state = DecoderState {
-            symbologies,
-            scanner: ScannerConfig::default(),
-        };
+        let state: DecoderState = (&DecoderConfig::new().enable(Ean13)).into();
         assert!(state.ean_enabled());
     }
 
