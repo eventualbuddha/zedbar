@@ -1424,8 +1424,8 @@ impl qr_finder {
                 let mut sum: i32 = 0;
                 let start = (n >> 2) as usize;
                 let end = (n - (n >> 2)) as usize;
-                for i in start..end {
-                    sum = sum.wrapping_add(self.edge_pts[e][i].extent);
+                for pt in &self.edge_pts[e][start..end] {
+                    sum = sum.wrapping_add(pt.extent);
                 }
                 let n_trimmed = n - ((n >> 2) << 1);
                 let mean = qr_divround(sum, n_trimmed);
@@ -1574,18 +1574,18 @@ fn qr_finder_ransac(_f: &mut qr_finder, _hom: &qr_aff, rng: &mut ChaCha8Rng, _e:
             ) as i32;
             let mut ninliers = 0;
 
-            for j in 0..n as usize {
-                if qr_point_ccw(&p0, &p1, &_f.edge_pts[edge_idx][j].pos).abs() <= thresh {
-                    _f.edge_pts[edge_idx][j].extent |= 1;
+            for pt in &mut _f.edge_pts[edge_idx][..n as usize] {
+                if qr_point_ccw(&p0, &p1, &pt.pos).abs() <= thresh {
+                    pt.extent |= 1;
                     ninliers += 1;
                 } else {
-                    _f.edge_pts[edge_idx][j].extent &= !1;
+                    pt.extent &= !1;
                 }
             }
 
             if ninliers > best_ninliers {
-                for j in 0..n as usize {
-                    _f.edge_pts[edge_idx][j].extent <<= 1;
+                for pt in &mut _f.edge_pts[edge_idx][..n as usize] {
+                    pt.extent <<= 1;
                 }
                 best_ninliers = ninliers;
 

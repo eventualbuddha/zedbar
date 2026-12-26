@@ -358,8 +358,8 @@ impl EanDecoder {
     /// EAN checksum verification
     fn ean_verify_checksum(&self, n: usize) -> i8 {
         let mut chk: u8 = 0;
-        for i in 0..n {
-            let d = self.buf[i] as u8;
+        for (i, &digit) in self.buf[..n].iter().enumerate() {
+            let d = digit as u8;
             zassert!(d < 10, -1, "i={:x} d={:x} chk={:x}", i, d, chk);
             chk = chk.wrapping_add(d);
             if (i ^ n) & 1 != 0 {
