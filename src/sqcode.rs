@@ -4,6 +4,8 @@
 //! Original C code copyright (C) 2018 Javier Serrano Polo <javier@jasp.net>
 //! Licensed under LGPL 3.0 or later
 
+use std::ops::Range;
+
 use crate::{SymbolType, image_data::ImageData, symbol::Symbol};
 
 #[derive(Debug, Copy, Clone, PartialEq)]
@@ -59,24 +61,12 @@ impl SqReader {
         }
 
         // Find starting pixel
-        let mut scan_x = 0u32;
-        let mut scan_y = 0u32;
-        let mut found_start = false;
-
-        'outer: for y in 0..img.height {
-            for x in 0..img.width {
-                if is_black(img, x as i32, y as i32) {
-                    scan_x = x;
-                    scan_y = y;
-                    found_start = true;
-                    break 'outer;
-                }
-            }
-        }
-
-        if !found_start {
+        let (width, height) = (img.width as usize, img.height as usize);
+        let Some(start) = first_black(&img.data[..width * height]) else {
             return Err(());
-        }
+        };
+        let mut scan_x = (start % width) as u32;
+        let mut scan_y = (start / width) as u32;
 
         // Scan starting dot
         let mut start_dot = Dot {
@@ -364,6 +354,48 @@ fn is_black_color(c: u8) -> bool {
     c <= 0x7f
 }
 
+/// The position of the first black pixel.
+fn first_black(pixels: &[u8]) -> Option<usize> {
+    let (chunks, _) = pixels.as_chunks();
+    let white = 16 * chunks.iter().take_while(|c| !any_black(c)).count();
+    let found = pixels[white..].iter().position(|&p| is_black_color(p))?;
+    Some(white + found)
+}
+
+/// The position of the last black pixel.
+fn last_black(pixels: &[u8]) -> Option<usize> {
+    let (_, chunks) = pixels.as_rchunks();
+    let white = 16 * chunks.iter().rev().take_while(|c| !any_black(c)).count();
+    let rest = &pixels[..pixels.len() - white];
+    rest.iter().rposition(|&p| is_black_color(p))
+}
+
+/// Checks every pixel without stopping early, which compiles to SIMD.
+fn any_black(pixels: &[u8; 16]) -> bool {
+    pixels.iter().fold(false, |any, &p| any | is_black_color(p))
+}
+
+/// The part of row `y` in `xs` that is inside the image, and where it starts.
+fn clamped_row(img: &ImageData, y: i32, xs: Range<i32>) -> (usize, &[u8]) {
+    let width = img.width as i32;
+    let (start, end) = (xs.start.clamp(0, width), xs.end.clamp(0, width));
+    if y < 0 || y >= img.height as i32 || start >= end {
+        return (0, &[]);
+    }
+    let row = &img.data[y as usize * width as usize..][..width as usize];
+    (start as usize, &row[start as usize..end as usize])
+}
+
+fn first_black_in_row(img: &ImageData, y: i32, xs: Range<i32>) -> Option<u32> {
+    let (start, row) = clamped_row(img, y, xs);
+    first_black(row).map(|i| (start + i) as u32)
+}
+
+fn last_black_in_row(img: &ImageData, y: i32, xs: Range<i32>) -> Option<u32> {
+    let (start, row) = clamped_row(img, y, xs);
+    last_black(row).map(|i| (start + i) as u32)
+}
+
 fn is_black(img: &ImageData, x: i32, y: i32) -> bool {
     if x < 0 || x >= img.width as i32 || y < 0 || y >= img.height as i32 {
         return false;
@@ -394,45 +426,27 @@ fn sq_scan_shape(img: &ImageData, dot: &mut Dot, start_x: i32, start_y: i32) {
     let mut width = 1u32;
     let mut height = 1u32;
 
-    // Expand the shape to find all connected black pixels
+    // Expand the shape to find all connected black pixels: move each side out
+    // while there is black just past it, until no side can move.
     loop {
-        let mut found_new = false;
-
-        for x in (x0 as i32 - 1)..=(x0 as i32 + width as i32) {
-            if is_black(img, x, y0 as i32 - 1) {
-                y0 -= 1;
-                height += 1;
-                found_new = true;
-                break;
-            }
-            if is_black(img, x, y0 as i32 + height as i32) {
-                height += 1;
-                found_new = true;
-                break;
-            }
+        let before = (width, height);
+        let (left, right) = (x0 as i32 - 1, (x0 + width) as i32);
+        while first_black_in_row(img, y0 as i32 - 1, left..right + 1).is_some() {
+            y0 -= 1;
+            height += 1;
         }
-
-        if found_new {
-            continue;
+        while first_black_in_row(img, (y0 + height) as i32, left..right + 1).is_some() {
+            height += 1;
         }
-
-        // Use checked arithmetic to avoid overflow
-        let y_end = y0.saturating_add(height);
-        for y in y0..y_end {
-            if is_black(img, x0 as i32 - 1, y as i32) {
-                x0 -= 1;
-                width += 1;
-                found_new = true;
-                break;
-            }
-            if is_black(img, x0 as i32 + width as i32, y as i32) {
-                width += 1;
-                found_new = true;
-                break;
-            }
+        let (top, bottom) = (y0 as i32, (y0 + height) as i32);
+        while (top..bottom).any(|y| is_black(img, x0 as i32 - 1, y)) {
+            x0 -= 1;
+            width += 1;
         }
-
-        if !found_new {
+        while (top..bottom).any(|y| is_black(img, (x0 + width) as i32, y)) {
+            width += 1;
+        }
+        if (width, height) == before {
             break;
         }
     }
@@ -470,26 +484,24 @@ fn sq_scan_shape(img: &ImageData, dot: &mut Dot, start_x: i32, start_y: i32) {
     }
 
     // Calculate weighted center for dot
-    let data = &img.data;
     let mut x_sum = 0u64;
     let mut y_sum = 0u64;
     let mut total_weight = 0u64;
 
-    // Use checked arithmetic to avoid overflow
-    let y_end = y0.saturating_add(height);
-    let x_end = x0.saturating_add(width);
-
-    for y in y0..y_end {
-        for x in x0..x_end {
-            if !is_black(img, x as i32, y as i32) {
-                continue;
-            }
-            let idx = y as usize * img.width as usize + x as usize;
-            let weight = (0xff - data[idx]) as u64;
-            x_sum += weight * x as u64;
-            y_sum += weight * y as u64;
-            total_weight += weight;
+    for y in y0..y0 + height {
+        let (_, row) = clamped_row(img, y as i32, x0 as i32..(x0 + width) as i32);
+        let mut row_weight = 0;
+        for (x, &pixel) in (u64::from(x0)..).zip(row) {
+            let weight = if is_black_color(pixel) {
+                u64::from(0xff - pixel)
+            } else {
+                0
+            };
+            row_weight += weight;
+            x_sum += weight * x;
         }
+        y_sum += row_weight * u64::from(y);
+        total_weight += row_weight;
     }
 
     dot.shape_type = Shape::Dot;
@@ -503,12 +515,11 @@ fn sq_scan_shape(img: &ImageData, dot: &mut Dot, start_x: i32, start_y: i32) {
 fn find_left_dot(img: &ImageData, dot: &Dot, found_x: &mut u32, found_y: &mut u32) -> bool {
     let y_end = dot.y0.saturating_add(dot.height);
     for y in dot.y0..y_end {
-        for x in ((dot.x0 as i32 - 2 * dot.width as i32)..=(dot.x0 as i32 - 1)).rev() {
-            if is_black(img, x, y as i32) {
-                *found_x = x as u32;
-                *found_y = y;
-                return true;
-            }
+        let x_end = dot.x0 as i32;
+        if let Some(x) = last_black_in_row(img, y as i32, x_end - 2 * dot.width as i32..x_end) {
+            *found_x = x;
+            *found_y = y;
+            return true;
         }
     }
     false
@@ -520,12 +531,10 @@ fn find_right_dot(img: &ImageData, dot: &Dot, found_x: &mut u32, found_y: &mut u
     let x_end = dot.x0.saturating_add(3 * dot.width);
 
     for y in dot.y0..y_end {
-        for x in x_start..x_end {
-            if is_black(img, x as i32, y as i32) {
-                *found_x = x;
-                *found_y = y;
-                return true;
-            }
+        if let Some(x) = first_black_in_row(img, y as i32, x_start as i32..x_end as i32) {
+            *found_x = x;
+            *found_y = y;
+            return true;
         }
     }
     false
@@ -538,7 +547,7 @@ fn find_bottom_dot(img: &ImageData, dot: &Dot, found_x: &mut u32, found_y: &mut 
         .and_then(|v| v.checked_sub(1))
         .unwrap_or(0);
     let y_start = dot.y0.saturating_add(dot.height);
-    let y_end = dot.y0.saturating_add(3 * dot.height);
+    let y_end = dot.y0.saturating_add(3 * dot.height).min(img.height);
 
     for x in (dot.x0..=x_end).rev() {
         for y in y_start..y_end {
@@ -550,4 +559,176 @@ fn find_bottom_dot(img: &ImageData, dot: &Dot, found_x: &mut u32, found_y: &mut 
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use rand::{RngExt, SeedableRng};
+    use rand_chacha::ChaCha8Rng;
+
+    use super::*;
+
+    /// zbar's shape growth, which starts over after every pixel it adds.
+    /// Returns the left, top, width and height.
+    fn grow_by_pixel(img: &ImageData, start_x: i32, start_y: i32) -> (u32, u32, u32, u32) {
+        let mut x0 = start_x as u32;
+        let mut y0 = start_y as u32;
+        let mut width = 1u32;
+        let mut height = 1u32;
+
+        loop {
+            let mut found_new = false;
+
+            for x in (x0 as i32 - 1)..=(x0 as i32 + width as i32) {
+                if is_black(img, x, y0 as i32 - 1) {
+                    y0 -= 1;
+                    height += 1;
+                    found_new = true;
+                    break;
+                }
+                if is_black(img, x, y0 as i32 + height as i32) {
+                    height += 1;
+                    found_new = true;
+                    break;
+                }
+            }
+
+            if found_new {
+                continue;
+            }
+
+            let y_end = y0.saturating_add(height);
+            for y in y0..y_end {
+                if is_black(img, x0 as i32 - 1, y as i32) {
+                    x0 -= 1;
+                    width += 1;
+                    found_new = true;
+                    break;
+                }
+                if is_black(img, x0 as i32 + width as i32, y as i32) {
+                    width += 1;
+                    found_new = true;
+                    break;
+                }
+            }
+
+            if !found_new {
+                break;
+            }
+        }
+
+        (x0, y0, width, height)
+    }
+
+    fn center_by_pixel(img: &ImageData, (x0, y0, width, height): (u32, u32, u32, u32)) -> Point {
+        let (mut x_sum, mut y_sum, mut total) = (0, 0, 0);
+        for y in y0..y0 + height {
+            for x in x0..x0 + width {
+                if is_black(img, x as i32, y as i32) {
+                    let weight = 0xff - u64::from(img.data[(y * img.width + x) as usize]);
+                    x_sum += weight * u64::from(x);
+                    y_sum += weight * u64::from(y);
+                    total += weight;
+                }
+            }
+        }
+        Point {
+            x: x_sum as f32 / total as f32 + 0.5,
+            y: y_sum as f32 / total as f32 + 0.5,
+        }
+    }
+
+    /// The first black pixel among `points`, checking each in turn.
+    fn first_by_pixel(
+        img: &ImageData,
+        mut points: impl Iterator<Item = (i32, i32)>,
+    ) -> Option<(u32, u32)> {
+        points
+            .find(|&(x, y)| is_black(img, x, y))
+            .map(|(x, y)| (x as u32, y as u32))
+    }
+
+    /// Gray rectangles, some overlapping, with a little noise on top.
+    fn random_image(rng: &mut ChaCha8Rng) -> ImageData {
+        let (width, height) = (rng.random_range(1..90u32), rng.random_range(1..60u32));
+        let mut data = vec![255; (width * height) as usize];
+        for _ in 0..rng.random_range(0..12) {
+            let (x0, y0) = (rng.random_range(0..width), rng.random_range(0..height));
+            let (w, h) = (rng.random_range(1..25), rng.random_range(1..25));
+            let level = rng.random_range(0..=255);
+            for y in y0..(y0 + h).min(height) {
+                for x in x0..(x0 + w).min(width) {
+                    data[(y * width + x) as usize] = level;
+                }
+            }
+        }
+        for _ in 0..rng.random_range(0..20) {
+            let i = rng.random_range(0..data.len());
+            data[i] = rng.random();
+        }
+        ImageData {
+            width,
+            height,
+            data,
+        }
+    }
+
+    #[test]
+    fn searches_match_checking_each_pixel() {
+        let mut rng = ChaCha8Rng::seed_from_u64(0);
+        let (mut shapes, mut found) = (0, 0);
+        for _ in 0..3_000 {
+            let img = random_image(&mut rng);
+            let (w, h) = (img.width as i32, img.height as i32);
+            let all = (0..h).flat_map(|y| (0..w).map(move |x| (x, y)));
+            let first =
+                first_black(&img.data).map(|i| (i as u32 % img.width, i as u32 / img.width));
+            assert_eq!(first, first_by_pixel(&img, all));
+
+            let (x, y) = (rng.random_range(0..w), rng.random_range(0..h));
+            if !is_black(&img, x, y) {
+                continue;
+            }
+            shapes += 1;
+            let mut dot = Dot {
+                shape_type: Shape::Void,
+                x0: 0,
+                y0: 0,
+                width: 0,
+                height: 0,
+                center: Point { x: 0.0, y: 0.0 },
+            };
+            sq_scan_shape(&img, &mut dot, x, y);
+            let bounds = (dot.x0, dot.y0, dot.width, dot.height);
+            assert_eq!(bounds, grow_by_pixel(&img, x, y));
+            if dot.shape_type == Shape::Dot {
+                let center = center_by_pixel(&img, bounds);
+                assert_eq!((dot.center.x, dot.center.y), (center.x, center.y));
+            }
+
+            let (x0, y0) = (dot.x0 as i32, dot.y0 as i32);
+            let (x1, y1) = (x0 + dot.width as i32, y0 + dot.height as i32);
+            let (reach_x, reach_y) = (2 * dot.width as i32, 2 * dot.height as i32);
+            let left = (y0..y1).flat_map(|y| (x0 - reach_x..x0).rev().map(move |x| (x, y)));
+            let right = (y0..y1).flat_map(|y| (x1..x1 + reach_x).map(move |x| (x, y)));
+            let bottom = (x0..x1)
+                .rev()
+                .flat_map(|x| (y1..y1 + reach_y).map(move |y| (x, y)));
+            type Find = fn(&ImageData, &Dot, &mut u32, &mut u32) -> bool;
+            for (find, expected) in [
+                (find_left_dot as Find, first_by_pixel(&img, left)),
+                (find_right_dot, first_by_pixel(&img, right)),
+                (find_bottom_dot, first_by_pixel(&img, bottom)),
+            ] {
+                let (mut x, mut y) = (0, 0);
+                let actual = find(&img, &dot, &mut x, &mut y).then_some((x, y));
+                assert_eq!(actual, expected);
+                found += usize::from(actual.is_some());
+            }
+        }
+        assert!(
+            shapes > 500 && found > 200,
+            "{shapes} shapes, {found} found"
+        );
+    }
 }
