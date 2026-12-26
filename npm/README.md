@@ -164,7 +164,7 @@ const results = scanImageBytes(imageBytes, options);
 ### `QrSegment`
 
 - `mode` (`string`) - `"numeric"`, `"alphanumeric"`, `"byte"` or `"kanji"`.
-- `eci` (`number | undefined`) - The ECI designator in force, such as 26 for UTF-8. `undefined` means the code declared none, so the charset of byte data had to be guessed.
+- `eci` (`number | undefined`) - The ECI designator in force, such as 26 for UTF-8. `undefined` means the code declared none, so the charset of byte data had to be guessed. In a structured-append group it carries over from earlier codes, so a missing one may have changed it unseen.
 - `data` (`Uint8Array`) - The bytes before any charset conversion: ASCII characters in the numeric and alphanumeric modes, and Shift-JIS in kanji mode.
 
 ### `Point`

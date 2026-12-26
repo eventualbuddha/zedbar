@@ -209,7 +209,8 @@ impl QrSegment {
     }
 
     /// The ECI designator in force, such as 26 for UTF-8, or `undefined` if
-    /// the code declared none.
+    /// the code declared none. In a structured-append group it carries over
+    /// from earlier codes, so a missing one may have changed it unseen.
     #[wasm_bindgen(getter)]
     pub fn eci(&self) -> Option<u32> {
         self.inner.eci
