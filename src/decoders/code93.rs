@@ -270,11 +270,7 @@ fn validate_checksums(dcode: &ImageScanner) -> bool {
     } else {
         buf[n - 1] as i32
     };
-    if d != sum_k {
-        return false;
-    }
-
-    true
+    d == sum_k
 }
 
 /// Resolve scan direction and convert to ASCII

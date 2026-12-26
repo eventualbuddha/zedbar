@@ -1424,8 +1424,8 @@ impl qr_finder {
                 let mut sum: i32 = 0;
                 let start = (n >> 2) as usize;
                 let end = (n - (n >> 2)) as usize;
-                for i in start..end {
-                    sum = sum.wrapping_add(self.edge_pts[e][i].extent);
+                for pt in &self.edge_pts[e][start..end] {
+                    sum = sum.wrapping_add(pt.extent);
                 }
                 let n_trimmed = n - ((n >> 2) << 1);
                 let mean = qr_divround(sum, n_trimmed);
@@ -1574,18 +1574,18 @@ fn qr_finder_ransac(_f: &mut qr_finder, _hom: &qr_aff, rng: &mut ChaCha8Rng, _e:
             ) as i32;
             let mut ninliers = 0;
 
-            for j in 0..n as usize {
-                if qr_point_ccw(&p0, &p1, &_f.edge_pts[edge_idx][j].pos).abs() <= thresh {
-                    _f.edge_pts[edge_idx][j].extent |= 1;
+            for pt in &mut _f.edge_pts[edge_idx][..n as usize] {
+                if qr_point_ccw(&p0, &p1, &pt.pos).abs() <= thresh {
+                    pt.extent |= 1;
                     ninliers += 1;
                 } else {
-                    _f.edge_pts[edge_idx][j].extent &= !1;
+                    pt.extent &= !1;
                 }
             }
 
             if ninliers > best_ninliers {
-                for j in 0..n as usize {
-                    _f.edge_pts[edge_idx][j].extent <<= 1;
+                for pt in &mut _f.edge_pts[edge_idx][..n as usize] {
+                    pt.extent <<= 1;
                 }
                 best_ninliers = ninliers;
 
@@ -5767,10 +5767,6 @@ impl qr_code_data_list {
     }
 }
 
-fn text_is_ascii(text: &[u8]) -> bool {
-    text.iter().all(|&c| c < 0x80)
-}
-
 fn text_is_latin1(text: &[u8]) -> bool {
     text.iter().all(|&c| !(0x80..0xA0).contains(&c))
 }
@@ -5899,9 +5895,11 @@ fn flush_byte_run(
         sa_text.extend_from_slice(text.as_bytes());
         enc_list_mtf(enc_list, UTF_8);
         return true;
-    } else if text_is_ascii(bytebuf) {
-        // 8-bit-clean text: prefer UTF-8 over Shift-JIS, which would otherwise
-        // corrupt the backslashes used by the DoCoMo formats.
+    } else if std::str::from_utf8(bytebuf).is_ok() {
+        // Text in another encoding is rarely valid UTF-8 by accident, while
+        // UTF-8 often passes the Big5 check below. This also covers ASCII,
+        // where Shift-JIS would corrupt the backslashes used by the DoCoMo
+        // formats.
         enc_list_mtf(enc_list, UTF_8);
     } else if text_is_big5(bytebuf) {
         enc_list_mtf(enc_list, BIG5);
@@ -6600,6 +6598,24 @@ mod tests {
             qr_point_ccw(&[i32::MIN, i32::MIN], &[i32::MAX, 0], &[0, i32::MAX]),
             i32::MAX
         );
+    }
+
+    #[test]
+    fn byte_runs_prefer_valid_utf8_over_big5() {
+        let decode = |bytes: &[u8]| {
+            let mut enc_list = VecDeque::from(vec![UTF_8, SHIFT_JIS, BIG5, WINDOWS_1252]);
+            let mut text = Vec::new();
+            assert!(flush_byte_run(bytes, None, false, &mut enc_list, &mut text));
+            String::from_utf8(text).unwrap()
+        };
+
+        for text in ["José Müller, Zürich", "MECARD:N:測試;;", r"a\b"] {
+            assert!(text_is_big5(text.as_bytes()));
+            assert_eq!(decode(text.as_bytes()), text);
+        }
+
+        let (big5, _, _) = BIG5.encode("MECARD:N:測試;;");
+        assert_eq!(decode(&big5), "MECARD:N:測試;;");
     }
 
     /// Both homography builders take four image corners and form cofactors
