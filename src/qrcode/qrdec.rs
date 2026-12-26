@@ -6752,6 +6752,36 @@ mod tests {
     }
 
     #[test]
+    fn eci_carries_over_to_later_structured_append_codes() {
+        use qr_code_data_payload::{Bytes, ExtendedChannelInterpretation as Eci};
+        let code = |sa_index, payloads: Vec<qr_code_data_payload>| qr_code_data {
+            entries: payloads
+                .into_iter()
+                .map(|payload| qr_code_data_entry { payload })
+                .collect(),
+            sa_index,
+            sa_size: 4,
+            ..Default::default()
+        };
+        let list = qr_code_data_list {
+            qrdata: vec![
+                code(0, vec![Bytes(b"a".to_vec())]),
+                code(1, vec![Eci(7), Bytes(vec![0xBF])]),
+                code(2, vec![Bytes(vec![0xE0])]),
+                code(3, vec![Eci(26), Bytes("é".as_bytes().to_vec())]),
+            ],
+        };
+        let symbols = list.extract_text();
+        assert_eq!(symbols[0].data_string(), Some("aПрé"));
+        let ecis: Vec<_> = symbols[0]
+            .components()
+            .iter()
+            .map(|c| c.qr_metadata().unwrap().segments[0].eci)
+            .collect();
+        assert_eq!(ecis, [None, Some(7), Some(7), Some(26)]);
+    }
+
+    #[test]
     fn byte_runs_prefer_valid_utf8_over_big5() {
         let decode = |bytes: &[u8]| {
             let mut enc_list = VecDeque::from(vec![UTF_8, SHIFT_JIS, BIG5, WINDOWS_1252]);

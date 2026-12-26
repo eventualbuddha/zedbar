@@ -255,8 +255,8 @@ pub struct QrSegment {
     /// charset of any [`Byte`](QrMode::Byte) data had to be guessed.
     ///
     /// In a structured-append group a designator carries over to the codes
-    /// after it. This is the last one found, which is also what the text is
-    /// decoded with, so a missing code may have changed it unseen.
+    /// after it. This is the last one found, so a missing code may have
+    /// changed it unseen.
     pub eci: Option<u32>,
     /// The bytes before any charset conversion: ASCII characters in the
     /// numeric and alphanumeric modes, and Shift-JIS in kanji mode.
