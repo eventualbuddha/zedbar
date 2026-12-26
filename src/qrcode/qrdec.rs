@@ -4992,16 +4992,19 @@ impl QrReader {
             return (vec![], fail_regions);
         }
 
-        let bin = binarize(&img.data, img.width as usize, img.height as usize);
-
-        let mut qrlist = qr_code_data_list::default();
-        let mut triplet_fail_regions: Vec<BBox> = Vec::new();
-
         self.budget = match self.region_budget {
             Some(budget) => budget.region,
             None => SearchBudget::for_image(centers.len()),
         };
         let granted = self.budget.0;
+        if granted == 0 {
+            return (vec![], fail_regions);
+        }
+
+        let bin = binarize(&img.data, img.width as usize, img.height as usize);
+
+        let mut qrlist = qr_code_data_list::default();
+        let mut triplet_fail_regions: Vec<BBox> = Vec::new();
 
         if centers.len() >= 3 {
             self.match_centers(
