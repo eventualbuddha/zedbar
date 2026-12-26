@@ -628,7 +628,7 @@ mod tests {
         assert!(state.ean_enabled());
 
         // Verify checksum config
-        let ean13_config = state.get(SymbolType::Ean13).unwrap();
+        let ean13_config = state.get(SymbolType::Ean13);
         assert!(!ean13_config.checksum.add_check);
         assert!(ean13_config.checksum.emit_check);
 

@@ -589,24 +589,15 @@ impl ImageScanner {
     }
 
     pub(crate) fn should_emit_checksum(&self, sym: SymbolType) -> bool {
-        self.config
-            .get(sym)
-            .map(|c| c.checksum.emit_check)
-            .unwrap_or(false)
+        self.config.get(sym).checksum.emit_check
     }
 
     pub(crate) fn should_validate_checksum(&self, sym: SymbolType) -> bool {
-        self.config
-            .get(sym)
-            .map(|c| c.checksum.add_check)
-            .unwrap_or(false)
+        self.config.get(sym).checksum.add_check
     }
 
     pub(crate) fn get_length_limits(&self, sym: SymbolType) -> Option<(u32, u32)> {
-        self.config
-            .get(sym)
-            .and_then(|c| c.length_limits)
-            .map(|l| (l.min, l.max))
+        self.config.get(sym).length_limits.map(|l| (l.min, l.max))
     }
 
     /// Reset decoder to initial state
