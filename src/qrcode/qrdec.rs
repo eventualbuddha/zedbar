@@ -4002,34 +4002,46 @@ pub(crate) fn qr_finder_locate_crossing(
     0
 }
 
-/// Fetch a 5x5 alignment pattern and return it as a 25-bit value
+/// The 5x5 alignment pattern, one bit per module.
+const ALIGNMENT_PATTERN: u32 = 0x1F8D63F;
+
+/// Compare the image at (x0, y0) with the 5x5 alignment pattern
 ///
-/// Samples a 5x5 grid of pixels offset by (x0, y0) from the template positions
-/// in p, returning the result as a packed 25-bit unsigned integer.
-fn qr_alignment_pattern_fetch(
+/// Samples a 5x5 grid of pixels at the template positions in p, moved so its center is at
+/// (x0, y0). Returns the samples as a packed 25-bit value and how many of them differ from the
+/// pattern, or `None` as soon as a row brings the differences to `limit`.
+#[allow(clippy::too_many_arguments)]
+fn qr_alignment_pattern_match(
     p: &[[qr_point; 5]; 5],
     x0: i32,
     y0: i32,
     img: &[u8],
     width: i32,
     height: i32,
-) -> u32 {
+    limit: i32,
+) -> Option<(u32, i32)> {
     // The template positions come from a projection that may have collapsed,
     // so the offsets can be arbitrary. `qr_img_get_bit` clamps whatever it is
     // handed to the image, and zbar lets these wrap on the way there.
     let dx = x0.wrapping_sub(p[2][2][0]);
     let dy = y0.wrapping_sub(p[2][2][1]);
     let mut v = 0u32;
+    let mut dist = 0;
     let mut k = 0;
     for pi in p {
         for pij in pi {
             let x = pij[0].wrapping_add(dx);
             let y = pij[1].wrapping_add(dy);
-            v |= (qr_img_get_bit(img, width, height, x, y) as u32) << k;
+            let bit = qr_img_get_bit(img, width, height, x, y) as u32;
+            v |= bit << k;
+            dist += (bit ^ ((ALIGNMENT_PATTERN >> k) & 1)) as i32;
             k += 1;
         }
+        if dist >= limit {
+            return None;
+        }
     }
-    v
+    Some((v, dist))
 }
 
 /// Search for an alignment pattern near the given location
@@ -4082,8 +4094,9 @@ fn qr_alignment_pattern_search(
 
     let mut bestx = pattern[2][2][0];
     let mut besty = pattern[2][2][1];
-    let mut best_match = qr_alignment_pattern_fetch(&pattern, bestx, besty, img, width, height);
-    let mut best_dist = qr_hamming_dist(best_match, 0x1F8D63F, 25);
+    let (mut best_match, mut best_dist) =
+        qr_alignment_pattern_match(&pattern, bestx, besty, img, width, height, i32::MAX)
+            .expect("no limit to exceed");
 
     if best_dist > 0 {
         let u = _u - cell.u0;
@@ -4107,10 +4120,9 @@ fn qr_alignment_pattern_search(
                 // computed from the centre below.
                 if w != 0 {
                     pc = qr_hom_cell_fproject(cell, x, y, w);
-                    let match_val =
-                        qr_alignment_pattern_fetch(&pattern, pc[0], pc[1], img, width, height);
-                    let dist = qr_hamming_dist(match_val, 0x1F8D63F, best_dist + 1);
-                    if dist < best_dist {
+                    if let Some((match_val, dist)) = qr_alignment_pattern_match(
+                        &pattern, pc[0], pc[1], img, width, height, best_dist,
+                    ) {
                         best_match = match_val;
                         best_dist = dist;
                         bestx = pc[0];
@@ -4270,16 +4282,8 @@ fn qr_alignment_pattern_search(
 
     // If we actually found any such lines, apply the adjustment
     if nc[0] != 0 {
-        let dx = qr_divround(c[0][0], nc[0]);
-        let dy = qr_divround(c[0][1], nc[0]);
-        // But only if it doesn't make things too much worse
-        let match_val =
-            qr_alignment_pattern_fetch(&pattern, bestx + dx, besty + dy, img, width, height);
-        let dist = qr_hamming_dist(match_val, 0x1F8D63F, best_dist + 1);
-        if dist <= best_dist + 1 {
-            bestx += dx;
-            besty += dy;
-        }
+        bestx += qr_divround(c[0][0], nc[0]);
+        besty += qr_divround(c[0][1], nc[0]);
     }
 
     p[0] = bestx;
@@ -6867,6 +6871,29 @@ mod tests {
                 // corners that come from the runaway projection.
                 qr_hom_cell_init(
                     &mut cell, 0, 0, 176, 0, 0, 176, 176, 176, a, b, b, a, a, a, b, b,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn alignment_pattern_match_stops_only_at_the_limit() {
+        const SIZE: i32 = 5;
+        let at = |i: i32| i << QR_FINDER_SUBPREC;
+        let template: [[qr_point; 5]; 5] =
+            std::array::from_fn(|y| std::array::from_fn(|x| [at(x as i32), at(y as i32)]));
+        let mut rng = ChaCha8Rng::seed_from_u64(0);
+        for _ in 0..1_000 {
+            // Flip up to all 25 modules of a perfect pattern.
+            let flips =
+                (0..rng.random_range(0..40)).fold(0, |v, _| v | 1 << rng.random_range(0..25));
+            let bits = ALIGNMENT_PATTERN ^ flips;
+            let img: Vec<u8> = (0..25).map(|k| ((bits >> k) & 1) as u8).collect();
+            let distance = u32::count_ones(flips) as i32;
+            for limit in 0..=26 {
+                assert_eq!(
+                    qr_alignment_pattern_match(&template, at(2), at(2), &img, SIZE, SIZE, limit),
+                    (distance < limit).then_some((bits, distance)),
                 );
             }
         }
