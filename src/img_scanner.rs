@@ -77,6 +77,46 @@ fn is_second_differential_crossing(y2_1: i32, y2_2: i32) -> bool {
     }
 }
 
+/// Counts the pixels at the start of `line` that equal `pixel`.
+fn run_length(line: &[u8], pixel: u8) -> usize {
+    let (chunks, _) = line.as_chunks::<16>();
+    let whole = 16 * chunks.iter().take_while(|&&c| c == [pixel; 16]).count();
+    whole + line[whole..].iter().take_while(|&&p| p == pixel).count()
+}
+
+/// How many columns the vertical pass copies out of the image at a time.
+const COLUMN_BATCH: usize = 16;
+
+/// Copies every `step`th column from `x` on into `columns`, one after another.
+///
+/// Reading a batch of columns row by row, in square blocks, touches far fewer
+/// cache lines than walking down each column in turn.
+fn read_columns(data: &[u8], width: usize, x: usize, step: usize, columns: &mut [u8]) {
+    let height = data.len() / width;
+    let remaining = (width - x).div_ceil(step);
+    let mut block = [[0u8; COLUMN_BATCH]; COLUMN_BATCH];
+    for (rows, y) in data
+        .chunks(width * COLUMN_BATCH)
+        .zip((0..).step_by(COLUMN_BATCH))
+    {
+        for (row, out) in rows.chunks_exact(width).zip(&mut block) {
+            if step == 1 && x + COLUMN_BATCH <= width {
+                out.copy_from_slice(&row[x..x + COLUMN_BATCH]);
+            } else {
+                for (pixel, out) in row[x..].iter().step_by(step).zip(out) {
+                    *out = *pixel;
+                }
+            }
+        }
+        let filled = rows.len() / width;
+        for (i, column) in columns.chunks_exact_mut(height).take(remaining).enumerate() {
+            for (row, out) in block.iter().zip(&mut column[y..y + filled]) {
+                *out = row[i];
+            }
+        }
+    }
+}
+
 // Scanner constants from line_scanner.rs
 const ZBAR_FIXED: i32 = 5;
 const ROUND: u32 = 1 << (ZBAR_FIXED - 1); // 16
@@ -94,7 +134,6 @@ pub(crate) struct ImageScanner {
     /// Scanner state fields (formerly zbar_scanner_t)
     y1_min_thresh: u32,
     x: u32,
-    y0: [i32; 4],
     y1_sign: i32,
     y1_thresh: u32,
     cur_edge: u32,
@@ -172,7 +211,6 @@ impl Default for ImageScanner {
             // Scanner fields
             y1_min_thresh: ZBAR_SCANNER_THRESH_MIN,
             x: 0,
-            y0: [0; 4],
             y1_sign: 0,
             y1_thresh: 0,
             cur_edge: 0,
@@ -348,7 +386,6 @@ impl ImageScanner {
 
         // reset scanner and associated decoder
         self.x = 0;
-        self.y0 = Default::default();
         self.y1_sign = 0;
         self.y1_thresh = self.y1_min_thresh;
         self.cur_edge = 0;
@@ -359,81 +396,90 @@ impl ImageScanner {
         edge
     }
 
-    /// Process a single pixel intensity value
-    pub(crate) fn scan_y(&mut self, y: i32) -> SymbolType {
-        // retrieve short value history
-        let x = self.x;
-        let mut y0_1 = self.y0[((x.wrapping_sub(1)) & 3) as usize];
-        let mut y0_0 = y0_1;
+    /// Scans one line of pixels for edges, passing each to the decoders.
+    fn scan_line(&mut self, line: &[u8]) {
+        let Some(&first) = line.first() else {
+            return;
+        };
 
-        if x != 0 {
-            // update weighted moving average
-            y0_0 += ((y - y0_1) * EWMA_WEIGHT as i32) >> ZBAR_FIXED;
-            self.y0[(x & 3) as usize] = y0_0;
-        } else {
-            y0_0 = y;
-            y0_1 = y;
-            self.y0[0] = y;
-            self.y0[1] = y;
-            self.y0[2] = y;
-            self.y0[3] = y;
-        }
+        // The moving average at the last three pixels, most recent first.
+        let mut y0_1 = i32::from(first);
+        let mut y0_2 = y0_1;
+        let mut y0_3 = y0_1;
 
-        let y0_2 = self.y0[((x.wrapping_sub(2)) & 3) as usize];
-        let y0_3 = self.y0[((x.wrapping_sub(3)) & 3) as usize];
+        let mut x = 0;
+        while x < line.len() {
+            let y0_0 = y0_1 + (((i32::from(line[x]) - y0_1) * EWMA_WEIGHT as i32) >> ZBAR_FIXED);
 
-        // 1st differential @ x-1
-        let mut y1_1 = y0_1 - y0_2;
-        {
+            // Once the average has settled, more of the same pixel leaves it
+            // where it is and cannot make an edge.
+            if y0_0 == y0_1 && y0_1 == y0_2 && y0_2 == y0_3 {
+                x += run_length(&line[x..], line[x]);
+                continue;
+            }
+
+            // 1st differential @ x-1
+            let mut y1_1 = y0_1 - y0_2;
             let y1_2 = y0_2 - y0_3;
             if y1_1.abs() < y1_2.abs() && ((y1_1 >= 0) == (y1_2 >= 0)) {
                 y1_1 = y1_2;
             }
-        }
 
-        // 2nd differentials @ x-1 & x-2
-        let y2_1 = y0_0 - (y0_1 * 2) + y0_2;
-        let y2_2 = y0_1 - (y0_2 * 2) + y0_3;
+            // 2nd differentials @ x-1 & x-2
+            let y2_1 = y0_0 - (y0_1 * 2) + y0_2;
+            let y2_2 = y0_1 - (y0_2 * 2) + y0_3;
 
-        let mut edge = SymbolType::None;
-
-        // 2nd zero-crossing is 1st local min/max - could be edge
-        if is_second_differential_crossing(y2_1, y2_2)
-            && (self.calc_thresh() <= y1_1.unsigned_abs())
-        {
-            // check for 1st sign change
-            let y1_rev = if self.y1_sign > 0 { y1_1 < 0 } else { y1_1 > 0 };
-
-            if y1_rev {
-                // intensity change reversal - finalize previous edge
-                edge = self.process_edge();
+            // 2nd zero-crossing is 1st local min/max - could be edge. The
+            // adaptive threshold is never below the minimum, so the cheap
+            // comparison settles most pixels without computing it.
+            if y1_1.unsigned_abs() >= self.y1_min_thresh
+                && is_second_differential_crossing(y2_1, y2_2)
+            {
+                self.x = x as u32;
+                self.process_crossing(y1_1, y2_1, y2_2);
             }
 
-            if y1_rev || (self.y1_sign.abs() < y1_1.abs()) {
-                self.y1_sign = y1_1;
+            (y0_1, y0_2, y0_3) = (y0_0, y0_1, y0_2);
+            x += 1;
+        }
+        self.x = line.len() as u32;
+    }
 
-                // adaptive thresholding
-                // start at multiple of new min/max
-                self.y1_thresh = (y1_1.unsigned_abs() * THRESH_INIT + ROUND) >> ZBAR_FIXED;
-                if self.y1_thresh < self.y1_min_thresh {
-                    self.y1_thresh = self.y1_min_thresh;
-                }
-
-                // update current edge
-                let d = y2_1 - y2_2;
-                self.cur_edge = 1 << ZBAR_FIXED;
-                if d == 0 {
-                    self.cur_edge >>= 1;
-                } else if y2_1 != 0 {
-                    // interpolate zero crossing
-                    self.cur_edge -= (((y2_1 << ZBAR_FIXED) + 1) / d) as u32;
-                }
-                self.cur_edge += x << ZBAR_FIXED;
-            }
+    /// Handles a possible edge at the current position.
+    fn process_crossing(&mut self, y1_1: i32, y2_1: i32, y2_2: i32) {
+        if self.calc_thresh() > y1_1.unsigned_abs() {
+            return;
         }
 
-        self.x = x + 1;
-        edge
+        // check for 1st sign change
+        let y1_rev = if self.y1_sign > 0 { y1_1 < 0 } else { y1_1 > 0 };
+
+        if y1_rev {
+            // intensity change reversal - finalize previous edge
+            self.process_edge();
+        }
+
+        if y1_rev || (self.y1_sign.abs() < y1_1.abs()) {
+            self.y1_sign = y1_1;
+
+            // adaptive thresholding
+            // start at multiple of new min/max
+            self.y1_thresh = (y1_1.unsigned_abs() * THRESH_INIT + ROUND) >> ZBAR_FIXED;
+            if self.y1_thresh < self.y1_min_thresh {
+                self.y1_thresh = self.y1_min_thresh;
+            }
+
+            // update current edge
+            let d = y2_1 - y2_2;
+            self.cur_edge = 1 << ZBAR_FIXED;
+            if d == 0 {
+                self.cur_edge >>= 1;
+            } else if y2_1 != 0 {
+                // interpolate zero crossing
+                self.cur_edge -= (((y2_1 << ZBAR_FIXED) + 1) / d) as u32;
+            }
+            self.cur_edge += self.x << ZBAR_FIXED;
+        }
     }
 
     /// Flush scanner pipeline and start new scan
@@ -910,64 +956,32 @@ impl ImageScanner {
         let data = img.data.as_slice();
         self.new_scan();
 
-        // Horizontal scanning pass. An empty image has no scan lines at all;
-        // the border calculation below subtracts from the dimension, so it
-        // has to be skipped rather than clamped.
+        // Lines run in alternating directions, starting forward. An empty image
+        // has no scan lines at all; the border calculation subtracts from the
+        // dimension, so it has to be skipped rather than clamped.
+        let border = |len: u32, density: u32| ((len - 1) % density).div_ceil(2).min(len / 2);
+        let (width, height) = (w as usize, h as usize);
+
+        // Horizontal scanning pass
         let density = self.scanner_config.y_density;
         if density > 0 && w > 0 && h > 0 {
-            let mut p = 0;
-            let mut x = 0i32;
-            let mut y = 0i32;
-
-            let mut border = ((h - 1) % density).div_ceil(2);
-            if border > h / 2 {
-                border = h / 2;
-            }
-            assert!(border <= h);
             self.dy = 0;
-
-            // movedelta(0, border)
-            y += border as i32;
-            p += (border * w) as isize;
-            self.v = y;
-
-            while (y as u32) < h {
-                self.dx = 1;
-                self.du = 1;
-                self.umin = 0;
-                while (x as u32) < w {
-                    let d = data[p as usize];
-                    x += 1;
-                    p += 1;
-                    self.scan_y(d as i32);
+            let mut reversed = Vec::with_capacity(width);
+            let mut forward = true;
+            for y in (border(h, density)..h).step_by(density as usize) {
+                let row = &data[y as usize * width..][..width];
+                self.v = y as i32;
+                if forward {
+                    (self.dx, self.du, self.umin) = (1, 1, 0);
+                    self.scan_line(row);
+                } else {
+                    (self.dx, self.du, self.umin) = (-1, -1, w as i32);
+                    reversed.clear();
+                    reversed.extend(row.iter().rev());
+                    self.scan_line(&reversed);
                 }
                 self.quiet_border();
-
-                // movedelta(-1, density)
-                x -= 1;
-                y += density as i32;
-                p += -1 + (density as i32 * w as i32) as isize;
-                self.v = y;
-                if (y as u32) >= h {
-                    break;
-                }
-
-                self.dx = -1;
-                self.du = -1;
-                self.umin = w as i32;
-                while x >= 0 {
-                    let d = data[p as usize];
-                    x -= 1;
-                    p -= 1;
-                    self.scan_y(d as i32);
-                }
-                self.quiet_border();
-
-                // movedelta(1, density)
-                x += 1;
-                y += density as i32;
-                p += 1 + (density as i32 * w as i32) as isize;
-                self.v = y;
+                forward = !forward;
             }
         }
         self.dx = 0;
@@ -975,57 +989,29 @@ impl ImageScanner {
         // Vertical scanning pass
         let density = self.scanner_config.x_density;
         if density > 0 && w > 0 && h > 0 {
-            let mut p = 0;
-            let mut x = 0i32;
-            let mut y = 0i32;
-
-            let mut border = ((w - 1) % density).div_ceil(2);
-            if border > w / 2 {
-                border = w / 2;
-            }
-            assert!(border <= w);
-            // movedelta(border, 0)
-            x += border as i32;
-            p += border as isize;
-            self.v = x;
-
-            while (x as u32) < w {
-                self.dy = 1;
-                self.du = 1;
-                self.umin = 0;
-                while (y as u32) < h {
-                    let d = data[p as usize];
-                    y += 1;
-                    p += w as isize;
-                    self.scan_y(d as i32);
+            let mut columns = vec![0; height * COLUMN_BATCH];
+            let mut forward = true;
+            let mut xs = (border(w, density)..w).step_by(density as usize).peekable();
+            while let Some(&first) = xs.peek() {
+                read_columns(
+                    &data[..width * height],
+                    width,
+                    first as usize,
+                    density as usize,
+                    &mut columns,
+                );
+                for (column, x) in columns.chunks_exact_mut(height).zip(&mut xs) {
+                    self.v = x as i32;
+                    if forward {
+                        (self.dy, self.du, self.umin) = (1, 1, 0);
+                    } else {
+                        (self.dy, self.du, self.umin) = (-1, -1, h as i32);
+                        column.reverse();
+                    }
+                    self.scan_line(column);
+                    self.quiet_border();
+                    forward = !forward;
                 }
-                self.quiet_border();
-
-                // movedelta(density, -1)
-                x += density as i32;
-                y -= 1;
-                p += (density as isize) - (w as isize);
-                self.v = x;
-                if (x as u32) >= w {
-                    break;
-                }
-
-                self.dy = -1;
-                self.du = -1;
-                self.umin = h as i32;
-                while y >= 0 {
-                    let d = data[p as usize];
-                    y -= 1;
-                    p -= w as isize;
-                    self.scan_y(d as i32);
-                }
-                self.quiet_border();
-
-                // movedelta(density, 1)
-                x += density as i32;
-                y += 1;
-                p += (density as isize) + (w as isize);
-                self.v = x;
             }
         }
         self.dy = 0;
@@ -1201,7 +1187,74 @@ impl ImageScanner {
 
 #[cfg(test)]
 mod tests {
+    use rand::{RngExt, SeedableRng};
+    use rand_chacha::ChaCha8Rng;
+
     use super::*;
+
+    /// zbar's scanner, which does the full calculation at every pixel.
+    fn scan_line_by_pixel(scanner: &mut ImageScanner, line: &[u8]) {
+        let mut y0 = [i32::from(line[0]); 4];
+        for (x, &pixel) in line.iter().enumerate() {
+            y0.rotate_right(1);
+            y0[0] = y0[1] + (((i32::from(pixel) - y0[1]) * EWMA_WEIGHT as i32) >> ZBAR_FIXED);
+            let mut y1_1 = y0[1] - y0[2];
+            let y1_2 = y0[2] - y0[3];
+            if y1_1.abs() < y1_2.abs() && ((y1_1 >= 0) == (y1_2 >= 0)) {
+                y1_1 = y1_2;
+            }
+            let y2_1 = y0[0] - (y0[1] * 2) + y0[2];
+            let y2_2 = y0[1] - (y0[2] * 2) + y0[3];
+            scanner.x = x as u32;
+            if is_second_differential_crossing(y2_1, y2_2) {
+                scanner.process_crossing(y1_1, y2_1, y2_2);
+            }
+        }
+        scanner.x = line.len() as u32;
+    }
+
+    #[test]
+    fn scan_line_finds_the_same_edges_as_scanning_by_pixel() {
+        let new_scanner = || ImageScanner::with_config(DecoderConfig::new());
+        let mut rng = ChaCha8Rng::seed_from_u64(0);
+        let mut edges = 0;
+        for _ in 0..2_000 {
+            // Flat runs, some of them noisy, of random lengths and levels.
+            let mut line = vec![];
+            for _ in 0..rng.random_range(1..12) {
+                let level = rng.random_range(0..=255u8);
+                let noise = [0, 0, 3, 30][rng.random_range(0..4)];
+                for _ in 0..rng.random_range(1..60) {
+                    line.push(level.saturating_add(rng.random_range(0..=noise)));
+                }
+            }
+
+            let (mut fast, mut slow) = (new_scanner(), new_scanner());
+            fast.scan_line(&line);
+            scan_line_by_pixel(&mut slow, &line);
+            let state = |s: &ImageScanner| (s.x, s.y1_sign, s.cur_edge, s.last_edge, s.idx, s.w);
+            assert_eq!(state(&fast), state(&slow), "{line:?}");
+            edges += usize::from(fast.last_edge != 0);
+        }
+        assert!(edges > 1_000, "only {edges} lines had an edge");
+    }
+
+    #[test]
+    fn read_columns_copies_every_step_th_column() {
+        for (width, height) in [(1, 1), (16, 16), (17, 33), (40, 15)] {
+            let data: Vec<u8> = (0..width * height).map(|i| (i % 251) as u8).collect();
+            for step in [1, 2, 7] {
+                for x in 0..width {
+                    let mut columns = vec![0; height * COLUMN_BATCH];
+                    read_columns(&data, width, x, step, &mut columns);
+                    for (column, x) in columns.chunks(height).zip((x..width).step_by(step)) {
+                        let expected: Vec<u8> = (0..height).map(|y| data[y * width + x]).collect();
+                        assert_eq!(column, expected, "{width}x{height} x={x} step={step}");
+                    }
+                }
+            }
+        }
+    }
 
     /// The crossing test must fire exactly once per zero crossing of the 2nd
     /// differential, which is why a zero at the previous sample does not
