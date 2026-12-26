@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.8.1](https://github.com/eventualbuddha/zedbar/compare/v0.8.0...v0.8.1) (2026-12-26)
+
+
+### Performance Improvements
+
+* cut scan instructions by up to 50% by skipping flat background ([64db156](https://github.com/eventualbuddha/zedbar/commit/64db156bd8044a46079dfbbb3857374ee70a0fe0))
+* **qrcode:** stop comparing an alignment pattern once it has lost ([6847b6e](https://github.com/eventualbuddha/zedbar/commit/6847b6e1089609812a349a1de85b49291286fb66))
+* skip linear decoders in retry scans that discard their results ([0a7839f](https://github.com/eventualbuddha/zedbar/commit/0a7839fe4174e563359b128f3c7d0da4abe861bb))
+
 ## [0.8.0](https://github.com/eventualbuddha/zedbar/compare/v0.7.1...v0.8.0) (2026-12-26)
 
 
