@@ -12,6 +12,7 @@ LC_ALL=C awk -v threshold="$threshold" '
   # The benchmarks color their output in CI.
   { gsub(/\033\[[0-9;]*m/, "") }
   /^scan::/ {
+    scans++
     name = $2
     sub(/:.*/, "", name)
   }
@@ -35,6 +36,10 @@ LC_ALL=C awk -v threshold="$threshold" '
     if (failed) exit 1
     if (!total) {
       print "no scans in the input" > "/dev/stderr"
+      exit 1
+    }
+    if (total != scans) {
+      print "found counts for only " total " of " scans " scans" > "/dev/stderr"
       exit 1
     }
     header = "| Scan | Base | This PR | Change |\n| --- | ---: | ---: | ---: |\n"
