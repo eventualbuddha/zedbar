@@ -463,6 +463,10 @@ impl Scanner {
                     continue;
                 }
             }
+            if !self.scanner.next_qr_region() {
+                unresolved.push(*region);
+                continue;
+            }
             // Pad by 50% of the region size on each side for quiet zone
             let pad_x = region.width / 2;
             let pad_y = region.height / 2;
@@ -476,10 +480,6 @@ impl Scanner {
                 continue;
             };
 
-            if !self.scanner.next_qr_region() {
-                unresolved.push(*region);
-                continue;
-            }
             retried += 1;
             let decoded = SCALES.iter().any(|&scale| {
                 cropped.upscale(scale).is_some_and(|mut upscaled| {
