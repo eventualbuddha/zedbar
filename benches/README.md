@@ -83,31 +83,23 @@ start target/criterion/report/index.html  # Windows
 - **Throughput** - Higher is better (images per second)
 - **Variance** - Lower is better (consistency)
 
-### Initial Findings
+### Example Results
 
-Based on quick benchmarks, here are some observations:
+One run on a Linux x86-64 machine with rqrr 0.11. zedbar scans for every
+symbology here, which is its default, while rqrr only looks for QR codes.
 
-**QR Codes:**
+| Image | zedbar | rqrr |
+|---|---:|---:|
+| `qr_simple` | 0.17 ms | 2.6 ms |
+| `qr_low_contrast` | 0.81 ms | 0.25 ms |
+| `qr_capstone_interference` | 0.69 ms | 0.32 ms |
+| `qr_large` | 8.3 ms | 4.1 ms |
+| `ean13` | 3.6 ms | - |
+| `ean8` | 3.6 ms | - |
+| `code128` | 3.8 ms | - |
+| `code39` | 4.0 ms | - |
 
-- **Simple QR**: zedbar (~730µs) is significantly faster than rqrr (~5.5ms)
-- **Low Contrast**: rqrr (~520µs) is faster than zedbar (~2.6ms)
-- **Capstone Interference**: rqrr (~690µs) is faster than zedbar (~2.4ms)
-- **Large QR**: zedbar (~25ms) is faster than rqrr (~8.8ms)
-
-**Trade-offs:**
-
-- zedbar excels at simple, clean QR codes and large images
-- rqrr is more robust for difficult/challenging QR codes
-- zedbar supports many 1D formats that rqrr doesn't support
-
-**1D Barcodes (zedbar only):**
-
-- EAN-13: ~12.4ms
-- EAN-8: ~12.6ms
-- Code 128: ~13.1ms
-- Code 39: ~14.7ms
-
-These are baseline numbers - run your own benchmarks with your specific images!
+These are only a rough guide, so run the benchmarks with your own images.
 
 ### Interpreting Comparisons
 

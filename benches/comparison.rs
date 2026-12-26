@@ -113,8 +113,12 @@ fn benchmark_rqrr(c: &mut Criterion) {
                 |b, gray| {
                     b.iter(|| {
                         let mut img = rqrr::PreparedImage::prepare(black_box(gray.clone()));
-                        let grids = img.detect_grids();
-                        black_box(grids.len())
+                        let decoded = img
+                            .detect_grids()
+                            .iter()
+                            .filter(|grid| grid.decode().is_ok())
+                            .count();
+                        black_box(decoded)
                     });
                 },
             );

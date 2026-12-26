@@ -1,0 +1,22 @@
+[package]
+name = "zedbar-callgrind"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Instruction-count benchmarks for zedbar, run by scripts/bench-compare.sh"
+
+[lib]
+path = "lib.rs"
+
+[[bench]]
+name = "scan"
+harness = false
+
+[dev-dependencies]
+gungraun = "0.20"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+zedbar = { path = "../.." }
+
+# Kept out of the main crate's workspace so that its lockfile and builds never
+# include gungraun.
+[workspace]
