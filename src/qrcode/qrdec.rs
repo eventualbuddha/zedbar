@@ -6,7 +6,10 @@
 //! Rust port based on C code from the ZBar library.
 //! Licensed under LGPL 3.0 or later
 
-use std::{collections::VecDeque, mem::swap};
+use std::{
+    collections::{HashSet, VecDeque},
+    mem::swap,
+};
 
 use crate::decoder::BBox;
 
@@ -415,6 +418,9 @@ pub(crate) struct qr_finder_center {
 
     /// The list of edge points from the crossing lines.
     edge_pts: Vec<qr_finder_edge_pt>,
+
+    /// The width of the three-module core.
+    core: i32,
 }
 
 /// One scan across a candidate finder, perpendicular to its surviving
@@ -580,7 +586,11 @@ fn recover_partial_finders(
                     });
                 }
             }
-            centers.push(qr_finder_center { pos, edge_pts });
+            centers.push(qr_finder_center {
+                pos,
+                edge_pts,
+                core: middle.len,
+            });
         }
     }
 }
@@ -2466,6 +2476,7 @@ pub(crate) fn qr_finder_find_crossings(
                     qr_finder_get_edge_pts(vclustered, &vneighbor_indices, Direction::Vertical),
                 ]
                 .concat(),
+                core: a.len / 2 + b.len / 2,
             })
         }
     }
@@ -4512,6 +4523,98 @@ impl Default for QrReader {
     }
 }
 
+/// The number of centers above which `likely_triplets` go first.
+const MANY_CENTERS: usize = 16;
+
+/// Whether three finder centers are placed like those of one QR code.
+fn is_near_right_isosceles(
+    a: &qr_finder_center,
+    b: &qr_finder_center,
+    c: &qr_finder_center,
+) -> bool {
+    // Quick geometric pre-filter: for a valid QR code, the
+    // three finder centers form a right isosceles triangle.
+    // Check two properties:
+    // 1. Distance ratio: max_dist² < 6 * min_dist²
+    // 2. Right angle: max_dist² ≈ sum of the other two dist²
+    //    (Pythagorean theorem, with generous tolerance for
+    //    perspective distortion)
+    // These checks are much cheaper than try_configuration.
+    let d_ab = qr_point_distance2(&a.pos, &b.pos);
+    let d_ac = qr_point_distance2(&a.pos, &c.pos);
+    let d_bc = qr_point_distance2(&b.pos, &c.pos);
+    let max_d = d_ab.max(d_ac).max(d_bc);
+    let min_d = d_ab.min(d_ac).min(d_bc);
+    // The middle of the three, without summing them —
+    // three squared distances do not fit in a `u32`.
+    let mid_d = (d_ab as u64 + d_ac as u64 + d_bc as u64) - max_d as u64 - min_d as u64;
+    if min_d == 0 || max_d > min_d.saturating_mul(6) {
+        return false;
+    }
+    // For a right triangle, max ≈ min + mid. Allow 50% error
+    // for perspective distortion.
+    let sum = min_d as u64 + mid_d;
+    let max_d64 = max_d as u64;
+    max_d64.saturating_mul(2) <= sum.saturating_mul(3)
+        && sum.saturating_mul(2) <= max_d64.saturating_mul(3)
+}
+
+/// Whether `pos` is inside the quadrilateral with corners `[ul, ur, dl, dr]`,
+/// which may be mirrored.
+fn bbox_contains(bbox: &[qr_point; 4], pos: &qr_point) -> bool {
+    let [ul, ur, dl, dr] = bbox;
+    let turns = [(ul, ur), (ur, dr), (dr, dl), (dl, ul)].map(|(a, b)| qr_point_ccw(a, b, pos));
+    turns.iter().all(|&t| t >= 0) || turns.iter().all(|&t| t <= 0)
+}
+
+/// Picks the triplets of centers most likely to belong to one code: close
+/// together and alike in size. Each center's best triplet comes first, then
+/// each center's second best, and so on.
+fn likely_triplets(centers: &[qr_finder_center], budget: &mut SearchBudget) -> Vec<[usize; 3]> {
+    const NEIGHBORS: usize = 24;
+    const PER_CENTER: usize = 2;
+
+    let mut ranked = Vec::new();
+    let mut near = Vec::with_capacity(centers.len());
+    for (i, a) in centers.iter().enumerate() {
+        let work = centers.len() + NEIGHBORS * NEIGHBORS / 2;
+        if !budget.spend(work as u64) {
+            break;
+        }
+
+        near.clear();
+        near.extend(centers.iter().enumerate().filter_map(|(j, b)| {
+            let alike = a.core.min(b.core) as i64 * 2 >= a.core.max(b.core) as i64;
+            (j != i && alike).then(|| (qr_point_distance2(&a.pos, &b.pos), j))
+        }));
+        if near.len() > NEIGHBORS {
+            near.select_nth_unstable(NEIGHBORS);
+            near.truncate(NEIGHBORS);
+        }
+        near.sort_unstable();
+
+        let mut triplets = Vec::new();
+        for (n, &(d_ak, k)) in near.iter().enumerate() {
+            for &(d_aj, j) in &near[..n] {
+                // `a` is the corner between the two shorter sides.
+                let d_jk = qr_point_distance2(&centers[j].pos, &centers[k].pos);
+                if d_jk >= d_ak && is_near_right_isosceles(a, &centers[j], &centers[k]) {
+                    triplets.push((d_aj as u64 + d_ak as u64, j, k));
+                }
+            }
+        }
+        triplets.sort_unstable();
+        triplets.truncate(PER_CENTER);
+        ranked.extend(triplets.iter().enumerate().map(|(rank, &(size, j, k))| {
+            let mut triplet = [i, j, k];
+            triplet.sort_unstable();
+            (rank, size, triplet)
+        }));
+    }
+    ranked.sort_unstable();
+    ranked.into_iter().map(|(_, _, triplet)| triplet).collect()
+}
+
 impl QrReader {
     /// Makes the images scanned until `end_regions` share one search budget.
     pub(crate) fn begin_regions(&mut self) {
@@ -4959,21 +5062,48 @@ impl QrReader {
         height: i32,
         triplet_fail_regions: &mut Vec<BBox>,
     ) {
-        // The number of centers should be small, so an O(n^3) exhaustive search of
-        // which ones go together should be reasonable.
         let mut mark = vec![0u8; _centers.len()];
 
+        // The exhaustive search below is cubic, so among many centers it would
+        // run out of budget before it got to most of the codes. Half of the
+        // budget is kept for it, for codes that don't look likely.
+        let mut tried = HashSet::new();
+        if first_new == 0 && _centers.len() > MANY_CENTERS {
+            let reserve = self.budget.0 / 2;
+            self.budget.0 -= reserve;
+            // Ranking gets at most half of the rest, to leave some for decoding.
+            let mut ranking = SearchBudget(self.budget.0 / 2);
+            self.budget.0 -= ranking.0;
+            let likely = likely_triplets(_centers, &mut ranking);
+            self.budget.0 += ranking.0;
+            for triplet in likely {
+                if self.budget.0 == 0 {
+                    break;
+                }
+                if triplet.iter().all(|&i| mark[i] == 0) && tried.insert(triplet) {
+                    self.try_triplet(
+                        qrlist,
+                        _centers,
+                        &mut mark,
+                        triplet,
+                        img,
+                        width,
+                        height,
+                        triplet_fail_regions,
+                    );
+                }
+            }
+            self.budget.0 += reserve;
+        }
+
         for i in 0.._centers.len() {
-            // TODO: We might be able to accelerate this step significantly by
-            // considering the remaining finder centers in a more intelligent order,
-            // based on the first finder center we just chose.
             for j in i + 1.._centers.len() {
                 if mark[i] != 0 {
                     break;
                 }
 
                 for k in (j + 1).max(first_new).._centers.len() {
-                    if mark[j] != 0 {
+                    if mark[i] != 0 || mark[j] != 0 {
                         break;
                     }
 
@@ -4982,170 +5112,144 @@ impl QrReader {
                             return;
                         }
 
-                        // Quick geometric pre-filter: for a valid QR code, the
-                        // three finder centers form a right isosceles triangle.
-                        // Check two properties:
-                        // 1. Distance ratio: max_dist² < 6 * min_dist²
-                        // 2. Right angle: max_dist² ≈ sum of the other two dist²
-                        //    (Pythagorean theorem, with generous tolerance for
-                        //    perspective distortion)
-                        // These checks are much cheaper than try_configuration.
-                        let d_ij = qr_point_distance2(&_centers[i].pos, &_centers[j].pos);
-                        let d_ik = qr_point_distance2(&_centers[i].pos, &_centers[k].pos);
-                        let d_jk = qr_point_distance2(&_centers[j].pos, &_centers[k].pos);
-                        let max_d = d_ij.max(d_ik).max(d_jk);
-                        let min_d = d_ij.min(d_ik).min(d_jk);
-                        // The middle of the three, without summing them —
-                        // three squared distances do not fit in a `u32`.
-                        let mid_d =
-                            (d_ij as u64 + d_ik as u64 + d_jk as u64) - max_d as u64 - min_d as u64;
-                        if min_d == 0 || max_d > min_d.saturating_mul(6) {
-                            continue;
-                        }
-                        // For a right triangle, max ≈ min + mid. Allow 50% error
-                        // for perspective distortion.
-                        let sum = min_d as u64 + mid_d;
-                        let max_d64 = max_d as u64;
-                        if max_d64.saturating_mul(2) > sum.saturating_mul(3)
-                            || sum.saturating_mul(2) > max_d64.saturating_mul(3)
+                        if !is_near_right_isosceles(&_centers[i], &_centers[j], &_centers[k])
+                            || tried.contains(&[i, j, k])
                         {
                             continue;
                         }
-
-                        let mut qrdata = qr_code_data::default();
-                        let version = self.try_configuration(
-                            &mut qrdata,
+                        self.try_triplet(
+                            qrlist,
+                            _centers,
+                            &mut mark,
+                            [i, j, k],
                             img,
                             width,
                             height,
-                            _centers,
-                            [i, j, k],
+                            triplet_fail_regions,
                         );
-
-                        if version >= 0 {
-                            let mut ninside: usize;
-
-                            // Convert the bounding box we're returning to the user to normal
-                            // image coordinates
-                            for point in qrdata.bbox.as_mut_slice() {
-                                point[0] >>= QR_FINDER_SUBPREC;
-                                point[1] >>= QR_FINDER_SUBPREC;
-                            }
-
-                            // Before the search for a code inside this one,
-                            // which draws on the same budget.
-                            self.budget.0 += SearchBudget::DECODE_CREDIT;
-
-                            // Mark these centers as used
-                            mark[i] = 1;
-                            mark[j] = 1;
-                            mark[k] = 1;
-
-                            // Find any other finder centers located inside this code
-                            ninside = 0;
-                            for l in 0.._centers.len() {
-                                if mark[l] == 0
-                                    && qr_point_ccw(
-                                        &qrdata.bbox[0],
-                                        &qrdata.bbox[1],
-                                        &_centers[l].pos,
-                                    ) >= 0
-                                    && qr_point_ccw(
-                                        &qrdata.bbox[1],
-                                        &qrdata.bbox[3],
-                                        &_centers[l].pos,
-                                    ) >= 0
-                                    && qr_point_ccw(
-                                        &qrdata.bbox[3],
-                                        &qrdata.bbox[2],
-                                        &_centers[l].pos,
-                                    ) >= 0
-                                    && qr_point_ccw(
-                                        &qrdata.bbox[2],
-                                        &qrdata.bbox[0],
-                                        &_centers[l].pos,
-                                    ) >= 0
-                                {
-                                    mark[l] = 2;
-                                    ninside += 1;
-                                }
-                            }
-
-                            if ninside >= 3 {
-                                // We might have a "Double QR": a code inside a code.
-                                // Copy the relevant centers to a new array and do a search confined
-                                // to that subset.
-                                let mut inside = vec![];
-                                for l in 0.._centers.len() {
-                                    if mark[l] == 2 {
-                                        inside.push(_centers[l].clone());
-                                    }
-                                }
-                                self.match_centers(
-                                    qrlist,
-                                    &mut inside,
-                                    0,
-                                    img,
-                                    width,
-                                    height,
-                                    triplet_fail_regions,
-                                );
-                            }
-
-                            // Mark _all_ such centers used: codes cannot partially overlap
-                            for m in mark.iter_mut() {
-                                if *m == 2 {
-                                    *m = 1;
-                                }
-                            }
-
-                            // Add the data to the list
-                            qrlist.qrdata.push(qrdata);
-                        } else {
-                            // The triplet passed the right-isosceles geometric
-                            // pre-filter (so it really does look like a QR's
-                            // three finder patterns) but `try_configuration`
-                            // couldn't decode it. Record a tight bbox over just
-                            // these three centers so the retry path can crop
-                            // and upscale this specific candidate, instead of
-                            // falling back to a much looser cluster bbox that
-                            // may sweep in unrelated noise from across the
-                            // image.
-                            let pi = &_centers[i].pos;
-                            let pj = &_centers[j].pos;
-                            let pk = &_centers[k].pos;
-                            let min_x = pi[0].min(pj[0]).min(pk[0]) >> QR_FINDER_SUBPREC;
-                            let max_x = pi[0].max(pj[0]).max(pk[0]) >> QR_FINDER_SUBPREC;
-                            let min_y = pi[1].min(pj[1]).min(pk[1]) >> QR_FINDER_SUBPREC;
-                            let max_y = pi[1].max(pj[1]).max(pk[1]) >> QR_FINDER_SUBPREC;
-                            if min_x >= 0
-                                && min_y >= 0
-                                && max_x > min_x
-                                && max_y > min_y
-                                && triplet_fail_regions.len() < MAX_FAIL_REGIONS
-                            {
-                                let region = (
-                                    min_x as u32,
-                                    min_y as u32,
-                                    (max_x - min_x) as u32,
-                                    (max_y - min_y) as u32,
-                                );
-                                // Failing triplets that share two centers
-                                // produce the same box over and over.
-                                if !triplet_fail_regions.contains(&region) {
-                                    triplet_fail_regions.push(region);
-                                }
-                            }
-
-                            // We're unlikely to find a valid code in all this
-                            // clutter, so give up once the budget is gone.
-                            if !self.budget.spend(SearchBudget::ATTEMPT) {
-                                return;
-                            }
+                        // We're unlikely to find a valid code in all this
+                        // clutter, so give up once the budget is gone.
+                        if self.budget.0 == 0 {
+                            return;
                         }
                     }
                 }
             }
+        }
+    }
+
+    /// Tries to decode the code whose finder centers are `triplet`, and marks
+    /// the centers it uses or covers.
+    #[allow(clippy::too_many_arguments)]
+    fn try_triplet(
+        &mut self,
+        qrlist: &mut qr_code_data_list,
+        _centers: &mut [qr_finder_center],
+        mark: &mut [u8],
+        triplet: [usize; 3],
+        img: &[u8],
+        width: i32,
+        height: i32,
+        triplet_fail_regions: &mut Vec<BBox>,
+    ) {
+        let [i, j, k] = triplet;
+        let mut qrdata = qr_code_data::default();
+        let version = self.try_configuration(&mut qrdata, img, width, height, _centers, triplet);
+
+        if version >= 0 {
+            // Convert the bounding box we're returning to the user to normal
+            // image coordinates
+            for point in qrdata.bbox.as_mut_slice() {
+                point[0] >>= QR_FINDER_SUBPREC;
+                point[1] >>= QR_FINDER_SUBPREC;
+            }
+
+            // Before the search for a code inside this one,
+            // which draws on the same budget.
+            self.budget.0 += SearchBudget::DECODE_CREDIT;
+
+            // Mark these centers as used
+            mark[i] = 1;
+            mark[j] = 1;
+            mark[k] = 1;
+
+            // Find any other finder centers located inside this code
+            let mut ninside = 0;
+            for l in 0.._centers.len() {
+                let pos = _centers[l].pos.map(|p| p >> QR_FINDER_SUBPREC);
+                if mark[l] == 0 && bbox_contains(&qrdata.bbox, &pos) {
+                    mark[l] = 2;
+                    ninside += 1;
+                }
+            }
+
+            if ninside >= 3 {
+                // We might have a "Double QR": a code inside a code.
+                // Copy the relevant centers to a new array and do a search confined
+                // to that subset.
+                let mut inside = vec![];
+                for l in 0.._centers.len() {
+                    if mark[l] == 2 {
+                        inside.push(_centers[l].clone());
+                    }
+                }
+                self.match_centers(
+                    qrlist,
+                    &mut inside,
+                    0,
+                    img,
+                    width,
+                    height,
+                    triplet_fail_regions,
+                );
+            }
+
+            // Mark _all_ such centers used: codes cannot partially overlap
+            for m in mark.iter_mut() {
+                if *m == 2 {
+                    *m = 1;
+                }
+            }
+
+            // Add the data to the list
+            qrlist.qrdata.push(qrdata);
+        } else {
+            // The triplet passed the right-isosceles geometric
+            // pre-filter (so it really does look like a QR's
+            // three finder patterns) but `try_configuration`
+            // couldn't decode it. Record a tight bbox over just
+            // these three centers so the retry path can crop
+            // and upscale this specific candidate, instead of
+            // falling back to a much looser cluster bbox that
+            // may sweep in unrelated noise from across the
+            // image.
+            let pi = &_centers[i].pos;
+            let pj = &_centers[j].pos;
+            let pk = &_centers[k].pos;
+            let min_x = pi[0].min(pj[0]).min(pk[0]) >> QR_FINDER_SUBPREC;
+            let max_x = pi[0].max(pj[0]).max(pk[0]) >> QR_FINDER_SUBPREC;
+            let min_y = pi[1].min(pj[1]).min(pk[1]) >> QR_FINDER_SUBPREC;
+            let max_y = pi[1].max(pj[1]).max(pk[1]) >> QR_FINDER_SUBPREC;
+            if min_x >= 0
+                && min_y >= 0
+                && max_x > min_x
+                && max_y > min_y
+                && triplet_fail_regions.len() < MAX_FAIL_REGIONS
+            {
+                let region = (
+                    min_x as u32,
+                    min_y as u32,
+                    (max_x - min_x) as u32,
+                    (max_y - min_y) as u32,
+                );
+                // Failing triplets that share two centers
+                // produce the same box over and over.
+                if !triplet_fail_regions.contains(&region) {
+                    triplet_fail_regions.push(region);
+                }
+            }
+
+            self.budget.spend(SearchBudget::ATTEMPT);
         }
     }
 
@@ -6417,7 +6521,11 @@ mod tests {
                         }
                     }
                 }
-                qr_finder_center { pos, edge_pts }
+                qr_finder_center {
+                    pos,
+                    edge_pts,
+                    core: (3 * MODULE) << QR_FINDER_SUBPREC,
+                }
             })
             .collect();
 
@@ -6824,6 +6932,7 @@ mod tests {
         qr_finder_center {
             pos: sub(map(pixel)),
             edge_pts,
+            core: (3 * module) << QR_FINDER_SUBPREC,
         }
     }
 
@@ -7173,15 +7282,94 @@ mod tests {
         assert!(reader.next_region());
     }
 
+    #[test]
+    fn bbox_contains_only_points_inside() {
+        let upright = [[10, 10], [50, 10], [10, 50], [50, 50]];
+        let mirrored = [[10, 10], [10, 50], [50, 10], [50, 50]];
+        for bbox in [upright, mirrored] {
+            assert!(bbox_contains(&bbox, &[30, 20]));
+            for outside in [[30, 5], [5, 30], [55, 30], [30, 55]] {
+                assert!(!bbox_contains(&bbox, &outside));
+            }
+        }
+    }
+
+    /// Whether a code is found once `arrange` has added noise to its centers.
+    fn decodes_among_noise(
+        budget: u64,
+        arrange: impl FnOnce(Vec<qr_finder_center>) -> Vec<qr_finder_center>,
+    ) -> bool {
+        const SIZE: usize = 1000;
+        let (gray, width, _, dim) = rendered(b"noisy", 2, qrcode::EcLevel::M, NOISE_MODULE);
+        let mut page = vec![255; SIZE * SIZE];
+        for (row, line) in gray.chunks(width as usize).zip(page.chunks_mut(SIZE)) {
+            line[..row.len()].copy_from_slice(row);
+        }
+        let near = 15 * NOISE_MODULE / 2;
+        let far = near + (dim - 7) * NOISE_MODULE;
+        let code = [[near, near], [far, near], [near, far]].map(noise_center);
+        let mut reader = QrReader {
+            budget: SearchBudget(budget),
+            ..Default::default()
+        };
+        let mut qrlist = qr_code_data_list::default();
+        reader.match_centers(
+            &mut qrlist,
+            &mut arrange(code.to_vec()),
+            0,
+            &binarize(&page, SIZE, SIZE),
+            SIZE as i32,
+            SIZE as i32,
+            &mut Vec::new(),
+        );
+        qrlist.qrdata.len() == 1
+    }
+
+    const NOISE_MODULE: i32 = 4;
+
+    fn noise_center(pixel: [i32; 2]) -> qr_finder_center {
+        finder_center(pixel, NOISE_MODULE, &|p| p)
+    }
+
+    /// The last center is too large to match the others, so the code is only
+    /// found if the likely triplets of the noise leave some budget.
+    #[test]
+    fn unlikely_triplets_are_tried_despite_noise() {
+        let budget = 40 * SearchBudget::ATTEMPT;
+        assert!(decodes_among_noise(budget, |mut centers| {
+            centers[2].core *= 3;
+            centers.extend((0..49).map(|i| noise_center([300 + i % 7 * 90, 300 + i / 7 * 90])));
+            centers
+        }));
+    }
+
+    /// The code's centers are far apart in the list, so it is only found if
+    /// ranking the triplets leaves enough budget to try the best ones.
+    #[test]
+    fn ranking_many_centers_leaves_budget_for_decoding() {
+        assert!(decodes_among_noise(150_000, |code| {
+            let mut centers: Vec<_> = (0..200).map(|i| noise_center([i * 4 + 50, 900])).collect();
+            for (i, center) in [0, 170, 199].into_iter().zip(code) {
+                centers[i] = center;
+            }
+            centers
+        }));
+    }
+
     /// No three centers in a row form a right triangle, so none gets as far as
     /// a decode attempt, but looking at them all has to be paid for.
     #[test]
     fn geometric_checks_use_up_the_budget() {
-        const CENTERS: u64 = 50;
-        const TRIPLETS: u64 = CENTERS * (CENTERS - 1) * (CENTERS - 2) / 6;
+        const FEW: u64 = MANY_CENTERS as u64;
+        const TRIPLETS: u64 = FEW * (FEW - 1) * (FEW - 2) / 6;
 
-        for (budget, left) in [(TRIPLETS + 10, 10), (100, 0)] {
-            let mut centers: Vec<_> = (0..CENTERS as i32)
+        for (ncenters, budget, left) in [
+            (FEW, TRIPLETS + 10, 10),
+            (FEW, 100, 0),
+            (50, 100, 0),
+            (50, 20_000, 0),
+        ] {
+            let mut centers: Vec<_> = (0..ncenters as i32)
                 .map(|i| qr_finder_center {
                     pos: [(i * 9) << QR_FINDER_SUBPREC, 4 << QR_FINDER_SUBPREC],
                     ..Default::default()

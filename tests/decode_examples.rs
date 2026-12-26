@@ -1365,3 +1365,35 @@ fn test_qr_multibyte_eci_designator() {
     // Shift-JIS 0x82A0 0x82A2 are the kana that follow.
     assert_eq!(String::from_utf8_lossy(&data), "あい test");
 }
+
+/// A tilted page of codes gives far more combinations of finder patterns than
+/// there is time to try, so the likely ones have to come first.
+#[test]
+fn test_tilted_page_of_many_codes() {
+    const MODULE: f32 = 6.0;
+    const PITCH: f32 = 240.0;
+    const SIZE: u32 = 2400;
+    let codes: Vec<_> = (0..64)
+        .map(|i| qrcode::QrCode::new(format!("code number {i}")).unwrap())
+        .collect();
+    let (sin, cos) = 9f32.to_radians().sin_cos();
+    let page = image::GrayImage::from_fn(SIZE, SIZE, |x, y| {
+        let (x, y) = (x as f32 - 420.0, y as f32 - 60.0);
+        let (u, v) = (x * cos + y * sin, y * cos - x * sin);
+        let (col, row) = ((u / PITCH).floor(), (v / PITCH).floor());
+        if !(0.0..8.0).contains(&col) || !(0.0..8.0).contains(&row) {
+            return image::Luma([255]);
+        }
+        let code = &codes[(row * 8.0 + col) as usize];
+        let module = |t: f32| (t.rem_euclid(PITCH) / MODULE) as usize;
+        let (mx, my) = (module(u), module(v));
+        let dark = mx < code.width() && my < code.width() && code[(mx, my)] == qrcode::Color::Dark;
+        image::Luma([if dark { 0 } else { 255 }])
+    });
+
+    let mut image = Image::from_gray(page.as_raw(), SIZE, SIZE).unwrap();
+    let symbols = Scanner::new().scan(&mut image);
+    let texts: std::collections::HashSet<_> =
+        symbols.iter().filter_map(|s| s.data_string()).collect();
+    assert_eq!(texts.len(), 64);
+}
