@@ -359,6 +359,33 @@ fn build_scanner(options: Option<ScanOptions>) -> Result<Scanner, JsValue> {
     Ok(Scanner::with_config(config))
 }
 
+/// Maximum width or height accepted by [`scan_image_bytes`].
+const MAX_IMAGE_DIMENSION: u32 = 16_384;
+
+/// Maximum decoded pixel buffer allocation accepted by [`scan_image_bytes`].
+const MAX_IMAGE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
+
+fn scan_image(
+    mut image: Image,
+    options: Option<ScanOptions>,
+) -> Result<Vec<DecodeResult>, JsValue> {
+    let mut scanner = build_scanner(options)?;
+    let symbols = scanner.scan(&mut image);
+
+    Ok(symbols.iter().map(DecodeResult::from).collect())
+}
+
+fn decode_image_bytes(bytes: &[u8]) -> Result<image::DynamicImage, image::ImageError> {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
+    limits.max_alloc = Some(MAX_IMAGE_ALLOC_BYTES);
+
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
+    reader.limits(limits);
+    reader.decode()
+}
+
 /// Scan grayscale image data for barcodes and QR codes.
 ///
 /// `data` must be an array of 8-bit grayscale pixel values,
@@ -372,13 +399,10 @@ pub fn scan_grayscale(
     height: u32,
     options: Option<ScanOptions>,
 ) -> Result<Vec<DecodeResult>, JsValue> {
-    let mut image =
+    let image =
         Image::from_gray(data, width, height).map_err(|e| JsValue::from_str(&format!("{e:?}")))?;
 
-    let mut scanner = build_scanner(options)?;
-    let symbols = scanner.scan(&mut image);
-
-    Ok(symbols.iter().map(DecodeResult::from).collect())
+    scan_image(image, options)
 }
 
 /// Scan an encoded image (PNG, JPEG, BMP, WebP) for barcodes and QR codes.
@@ -387,7 +411,8 @@ pub fn scan_grayscale(
 /// supported formats: PNG, JPEG, BMP, or WebP.
 ///
 /// The image will be automatically decoded and converted to grayscale
-/// before scanning.
+/// before scanning. Images larger than 16,384 px on either side or requiring
+/// more than 128 MiB to decode are rejected.
 ///
 /// Returns an array of `DecodeResult` objects.
 #[wasm_bindgen(js_name = "scanImageBytes")]
@@ -395,19 +420,86 @@ pub fn scan_image_bytes(
     bytes: &[u8],
     options: Option<ScanOptions>,
 ) -> Result<Vec<DecodeResult>, JsValue> {
-    // Decode the image using the image crate
-    let img = image::load_from_memory(bytes)
-        .map_err(|e| JsValue::from_str(&format!("Failed to decode image: {}", e)))?;
+    let img = decode_image_bytes(bytes)
+        .map_err(|e| JsValue::from_str(&format!("Failed to decode image: {e}")))?;
 
     // Convert to grayscale, compositing transparency over white so that a
     // barcode drawn on a transparent background is not flattened to black.
     let zedbar_img = Image::from_dynamic(&img)
         .map_err(|e| JsValue::from_str(&format!("Failed to convert image: {e}")))?;
+    drop(img);
 
-    scan_grayscale(
-        zedbar_img.data(),
-        zedbar_img.width(),
-        zedbar_img.height(),
-        options,
-    )
+    scan_image(zedbar_img, options)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build a minimal PNG with the given IHDR dimensions and color type plus a
+    /// stub IDAT/IEND so `image` reaches both dimension and allocation limit
+    /// checks before encountering EOF.
+    fn png_header(width: u32, height: u32, color_type: u8) -> Vec<u8> {
+        fn crc32(bytes: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in bytes {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & (0u32.wrapping_sub(crc & 1)));
+                }
+            }
+            !crc
+        }
+
+        fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+            let mut body = Vec::with_capacity(4 + data.len());
+            body.extend_from_slice(kind);
+            body.extend_from_slice(data);
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(&body);
+            out.extend_from_slice(&crc32(&body).to_be_bytes());
+        }
+
+        let mut ihdr_data = Vec::with_capacity(13);
+        ihdr_data.extend_from_slice(&width.to_be_bytes());
+        ihdr_data.extend_from_slice(&height.to_be_bytes());
+        ihdr_data.extend_from_slice(&[8, color_type, 0, 0, 0]);
+
+        let mut out = Vec::new();
+        out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        push_chunk(&mut out, b"IHDR", &ihdr_data);
+        push_chunk(&mut out, b"IDAT", &[0x78, 0x01]);
+        push_chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    #[test]
+    fn decode_image_bytes_rejects_oversized_dimensions() {
+        let png = png_header(MAX_IMAGE_DIMENSION + 1, 1, 0);
+        let err = decode_image_bytes(&png).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                image::ImageError::Limits(ref e)
+                    if matches!(e.kind(), image::error::LimitErrorKind::DimensionError)
+            ),
+            "expected DimensionError, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn decode_image_bytes_rejects_excessive_allocation() {
+        // 10,000 x 10,000 RGBA8 = 400 MiB > MAX_IMAGE_ALLOC_BYTES (128 MiB),
+        // even though both dimensions are under MAX_IMAGE_DIMENSION.
+        let png = png_header(10_000, 10_000, 6);
+        let err = decode_image_bytes(&png).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                image::ImageError::Limits(ref e)
+                    if matches!(e.kind(), image::error::LimitErrorKind::InsufficientMemory)
+            ),
+            "expected InsufficientMemory, got: {err:?}"
+        );
+    }
 }

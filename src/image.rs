@@ -132,29 +132,100 @@ impl Image {
     /// ```
     pub fn from_dynamic(img: &::image::DynamicImage) -> Result<Self> {
         let gray = to_luma_over_white(img);
-        Self::from_gray(gray.as_raw(), gray.width(), gray.height())
+        let (width, height) = gray.dimensions();
+        let data = gray.into_raw();
+        if (data.len() as u64) != (width as u64) * (height as u64) {
+            return Err(Error::Invalid);
+        }
+        Ok(Self {
+            image: ImageData {
+                width,
+                height,
+                data,
+            },
+        })
     }
+}
+
+/// Composite an 8-bit channel over white using `a` in `[0, 255]`.
+#[cfg(feature = "image")]
+#[inline]
+fn over_white(c: u8, a: u8) -> u8 {
+    ((c as u32 * a as u32 + 255 * (255 - a as u32) + 127) / 255).min(255) as u8
 }
 
 /// Convert to grayscale, compositing any alpha channel over white.
 #[cfg(feature = "image")]
 fn to_luma_over_white(img: &::image::DynamicImage) -> ::image::GrayImage {
-    use ::image::{DynamicImage, Rgb, RgbImage};
+    use ::image::{DynamicImage, GrayImage, Luma};
+    use std::borrow::Cow;
 
     if !img.color().has_alpha() {
         return img.to_luma8();
     }
 
-    let rgba = img.to_rgba8();
-    let mut rgb = RgbImage::new(rgba.width(), rgba.height());
-    for (dst, src) in rgb.pixels_mut().zip(rgba.pixels()) {
-        let [r, g, b, a] = src.0;
-        // src-over white: c * a + 255 * (1 - a), in 8-bit fixed point.
-        let over_white =
-            |c: u8| ((c as u32 * a as u32 + 255 * (255 - a as u32) + 127) / 255).min(255) as u8;
-        *dst = Rgb([over_white(r), over_white(g), over_white(b)]);
+    if let DynamicImage::ImageLumaA8(la) = img {
+        let mut gray = GrayImage::new(la.width(), la.height());
+        for (dst, src) in gray.pixels_mut().zip(la.pixels()) {
+            let [l, a] = src.0;
+            *dst = Luma([over_white(l, a)]);
+        }
+        return gray;
     }
-    // Reuse the image crate's own luminance weights so opaque pixels convert
-    // exactly as they would have.
-    DynamicImage::ImageRgb8(rgb).to_luma8()
+
+    let rgba = match img {
+        DynamicImage::ImageRgba8(buf) => Cow::Borrowed(buf),
+        _ => Cow::Owned(img.to_rgba8()),
+    };
+    let mut gray = GrayImage::new(rgba.width(), rgba.height());
+    for (dst, src) in gray.pixels_mut().zip(rgba.pixels()) {
+        let [r, g, b, a] = src.0;
+        let r = u32::from(over_white(r, a));
+        let g = u32::from(over_white(g, a));
+        let b = u32::from(over_white(b, a));
+        // Matches `image`'s rounded BT.709 luminance conversion in `to_luma8()`.
+        *dst = Luma([((2126 * r + 7152 * g + 722 * b + 5000) / 10000) as u8]);
+    }
+    gray
+}
+
+#[cfg(all(test, feature = "image"))]
+mod tests {
+    use super::*;
+    use ::image::{DynamicImage, GrayAlphaImage, LumaA, Rgb, RgbImage, Rgba, RgbaImage};
+
+    #[test]
+    fn from_dynamic_rgba8_matches_rgb_compositing() {
+        let mut rgba = RgbaImage::new(8, 8);
+        let mut expected_rgb = RgbImage::new(8, 8);
+        for (i, (src, dst)) in rgba.pixels_mut().zip(expected_rgb.pixels_mut()).enumerate() {
+            let r = (i * 17) as u8;
+            let g = (i * 31) as u8;
+            let b = (i * 53) as u8;
+            let a = match i % 4 {
+                0 => 0,
+                1 => 85,
+                2 => 170,
+                _ => 255,
+            };
+            *src = Rgba([r, g, b, a]);
+            *dst = Rgb([over_white(r, a), over_white(g, a), over_white(b, a)]);
+        }
+
+        let actual = Image::from_dynamic(&DynamicImage::ImageRgba8(rgba)).expect("convert");
+        let expected = DynamicImage::ImageRgb8(expected_rgb).to_luma8();
+        assert_eq!(actual.data(), expected.as_raw());
+    }
+
+    #[test]
+    fn from_dynamic_luma_alpha8_composites_over_white() {
+        let mut la = GrayAlphaImage::new(4, 1);
+        la.put_pixel(0, 0, LumaA([0, 0])); // fully transparent black -> white
+        la.put_pixel(1, 0, LumaA([0, 255])); // opaque black -> black
+        la.put_pixel(2, 0, LumaA([0, 128])); // ~50% black over white
+        la.put_pixel(3, 0, LumaA([100, 255])); // opaque gray -> unchanged
+
+        let img = Image::from_dynamic(&DynamicImage::ImageLumaA8(la)).expect("convert");
+        assert_eq!(img.data(), &[255, 0, over_white(0, 128), 100]);
+    }
 }
