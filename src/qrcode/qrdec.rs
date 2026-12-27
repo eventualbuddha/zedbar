@@ -207,13 +207,6 @@ fn qr_extmul(a: i32, b: i32, r: i64) -> i64 {
     a as i64 * b as i64 + r
 }
 
-/// Sign mask: returns -1 if x < 0, else 0
-///
-/// This matches C macro QR_SIGNMASK.
-fn qr_signmask(x: i64) -> i64 {
-    -((x < 0) as i64)
-}
-
 /// Project alignment pattern center to corner of QR code
 ///
 /// Given three corners and an alignment pattern center, compute the fourth corner
@@ -223,56 +216,44 @@ fn qr_hom_project_alignment_to_corner(
     p3: &qr_point,
     dim: i32,
 ) -> Result<(i32, i32), i32> {
-    let p0 = &p[0];
-    let p1 = &p[1];
-    let p2 = &p[2];
+    let p0 = [i64::from(p[0][0]), i64::from(p[0][1])];
+    let p1 = [i64::from(p[1][0]), i64::from(p[1][1])];
+    let p2 = [i64::from(p[2][0]), i64::from(p[2][1])];
+    let p3 = [i64::from(p3[0]), i64::from(p3[1])];
+    let dim = i64::from(dim);
 
-    let c21 = p2[0] * p1[1] - p2[1] * p1[0];
-    let dx21 = p2[0] - p1[0];
-    let dy21 = p2[1] - p1[1];
+    let c21 = i128::from(p2[0]) * i128::from(p1[1]) - i128::from(p2[1]) * i128::from(p1[0]);
+    let dx21 = i128::from(p2[0] - p1[0]);
+    let dy21 = i128::from(p2[1] - p1[1]);
 
-    let mut w = qr_extmul(
-        dim - 7,
-        c21,
-        qr_extmul(
-            dim - 13,
-            p0[0] * dy21 - p0[1] * dx21,
-            qr_extmul(6, p3[0] * dy21 - p3[1] * dx21, 0),
-        ),
-    );
+    let w_signed = i128::from(dim - 7) * c21
+        + i128::from(dim - 13) * (i128::from(p0[0]) * dy21 - i128::from(p0[1]) * dx21)
+        + 6 * (i128::from(p3[0]) * dy21 - i128::from(p3[1]) * dx21);
 
     // The projection failed: invalid geometry
-    if w == 0 {
+    if w_signed == 0 {
         return Err(-1);
     }
 
-    let mask = qr_signmask(w);
-    w = (w + mask) ^ mask;
+    let (w, sign) = if w_signed < 0 {
+        (-w_signed, -1i128)
+    } else {
+        (w_signed, 1i128)
+    };
 
-    // Inline division with rounding for i64 precision
-    let brx_num = (qr_extmul(
-        (dim - 7) * p0[0],
-        p3[0] * dy21,
-        qr_extmul(
-            (dim - 13) * p3[0],
-            c21 - p0[1] * dx21,
-            qr_extmul(6 * p0[0], c21 - p3[1] * dx21, 0),
-        ),
-    ) + mask)
-        ^ mask;
-    let brx = ((brx_num + brx_num.signum() * (w >> 1)) / w) as i32;
+    let brx_num = sign
+        * (i128::from(dim - 7) * i128::from(p0[0]) * (i128::from(p3[0]) * dy21)
+            + i128::from(dim - 13) * i128::from(p3[0]) * (c21 - i128::from(p0[1]) * dx21)
+            + 6 * i128::from(p0[0]) * (c21 - i128::from(p3[1]) * dx21));
+    let brx = ((brx_num + brx_num.signum() * (w >> 1)) / w)
+        .clamp(i128::from(i32::MIN), i128::from(i32::MAX)) as i32;
 
-    let bry_num = (qr_extmul(
-        (dim - 7) * p0[1],
-        -p3[1] * dx21,
-        qr_extmul(
-            (dim - 13) * p3[1],
-            c21 + p0[0] * dy21,
-            qr_extmul(6 * p0[1], c21 + p3[0] * dy21, 0),
-        ),
-    ) + mask)
-        ^ mask;
-    let bry = ((bry_num + bry_num.signum() * (w >> 1)) / w) as i32;
+    let bry_num = sign
+        * (i128::from(dim - 7) * i128::from(p0[1]) * (-i128::from(p3[1]) * dx21)
+            + i128::from(dim - 13) * i128::from(p3[1]) * (c21 + i128::from(p0[0]) * dy21)
+            + 6 * i128::from(p0[1]) * (c21 + i128::from(p3[0]) * dy21));
+    let bry = ((bry_num + bry_num.signum() * (w >> 1)) / w)
+        .clamp(i128::from(i32::MIN), i128::from(i32::MAX)) as i32;
 
     Ok((brx, bry))
 }
@@ -2140,14 +2121,9 @@ impl SubpixelBBox {
                     }
                 }
             }
-            if merged_any {
-                // Compact dead entries before the next sweep so later passes do
-                // not re-scan merged suffixes.
-                let mut keep = alive.into_iter();
-                items.retain(|_| keep.next().unwrap_or(false));
-            } else {
-                let mut keep = alive.into_iter();
-                items.retain(|_| keep.next().unwrap_or(false));
+            let mut keep = alive.into_iter();
+            items.retain(|_| keep.next().unwrap_or(false));
+            if !merged_any {
                 break;
             }
         }
@@ -4778,6 +4754,7 @@ impl QrReader {
 
     /// reset finder state between scans
     pub(crate) fn reset(&mut self) {
+        self.rng = ChaCha8Rng::from_seed([0u8; 32]);
         self.finder_lines[0].lines.clear();
         self.finder_lines[1].lines.clear();
     }
@@ -5847,10 +5824,15 @@ impl qr_code_data {
 
                     // If this is the first S-A header, save it
                     if self.sa_size == 0 {
-                        self.sa_index = ((bits >> 12) & 0xF) as u8;
-                        sa.sa_index = self.sa_index;
-                        self.sa_size = (((bits >> 8) & 0xF) + 1) as u8;
-                        sa.sa_size = self.sa_size;
+                        let sa_index = ((bits >> 12) & 0xF) as u8;
+                        let sa_size = (((bits >> 8) & 0xF) + 1) as u8;
+                        if sa_index >= sa_size {
+                            return -1;
+                        }
+                        self.sa_index = sa_index;
+                        sa.sa_index = sa_index;
+                        self.sa_size = sa_size;
+                        sa.sa_size = sa_size;
                         self.sa_parity = (bits & 0xFF) as u8;
                         sa.sa_parity = self.sa_parity;
                     }
@@ -6110,12 +6092,16 @@ impl qr_code_data_list {
                     for j in i..qrdata.len() {
                         if mark[j] == 0
                             && qrdata[j].sa_size as usize == sa_size
+                            && (qrdata[j].sa_index as usize) < sa_size
                             && qrdata[j].sa_parity == sa_parity
                             && sa[qrdata[j].sa_index as usize] < 0
                         {
                             sa[qrdata[j].sa_index as usize] = j as i32;
                             mark[j] = 1;
                         }
+                    }
+                    if sa[..sa_size].iter().all(|&idx| idx < 0) {
+                        continue;
                     }
                 } else {
                     sa[0] = i as i32;
@@ -6186,16 +6172,13 @@ impl qr_code_data_list {
                 // Order: Try UTF-8 first (strict), then SHIFT_JIS, then others, WINDOWS_1252 last (accepts anything)
                 let mut enc_list: VecDeque<&'static Encoding> =
                     VecDeque::from(vec![UTF_8, SHIFT_JIS, BIG5, WINDOWS_1252]);
-                let mut err = false;
+                let mut text_err = false;
                 let mut bytebuf: Vec<u8> = Vec::with_capacity(sa_ctext + 1);
                 let mut component_syms = Vec::new();
                 let mut incomplete = false;
 
                 let mut j = 0;
                 while j < sa_size {
-                    if err {
-                        break;
-                    }
                     let mut sym = Symbol::new(SymbolType::QrCode);
 
                     if sa[j] < 0 {
@@ -6213,7 +6196,9 @@ impl qr_code_data_list {
                         // A part is missing between two we do have: mark the
                         // break so a caller can see where text is absent
                         // rather than reading across the seam.
-                        sa_text.push(0);
+                        if !text_err {
+                            sa_text.push(0);
+                        }
                         sa_raw.push(0);
                     }
 
@@ -6235,29 +6220,34 @@ impl qr_code_data_list {
                             )
                         {
                             sa_raw.extend_from_slice(&bytebuf);
-                            if !flush_byte_run(
-                                &bytebuf,
-                                eci,
-                                has_kanji,
-                                &mut enc_list,
-                                &mut sa_text,
-                            ) {
-                                err = true;
-                                break;
+                            if !text_err
+                                && !flush_byte_run(
+                                    &bytebuf,
+                                    eci,
+                                    has_kanji,
+                                    &mut enc_list,
+                                    &mut sa_text,
+                                )
+                            {
+                                text_err = true;
                             }
                             bytebuf.clear();
                         }
 
                         match &entry.payload {
                             qr_code_data_payload::Numeric(data) => {
-                                sa_text.extend_from_slice(data);
+                                if !text_err {
+                                    sa_text.extend_from_slice(data);
+                                }
                                 sa_raw.extend_from_slice(data);
                             }
                             qr_code_data_payload::Alphanumeric(data) => {
                                 // `sa_raw` keeps the characters as the symbol
                                 // carries them, escapes and all; only the text
                                 // output gets the GS1 substitution.
-                                push_alnum_segment(&mut sa_text, data, fnc1 != 0);
+                                if !text_err {
+                                    push_alnum_segment(&mut sa_text, data, fnc1 != 0);
+                                }
                                 sa_raw.extend_from_slice(data);
                             }
                             qr_code_data_payload::Bytes(data)
@@ -6274,10 +6264,18 @@ impl qr_code_data_list {
                     // Flush at the end of each code, not of the whole group: a
                     // multi-byte character may be split across the segments of
                     // one code, but not across two separate codes.
-                    if !err && !bytebuf.is_empty() {
+                    if !bytebuf.is_empty() {
                         sa_raw.extend_from_slice(&bytebuf);
-                        if !flush_byte_run(&bytebuf, eci, has_kanji, &mut enc_list, &mut sa_text) {
-                            err = true;
+                        if !text_err
+                            && !flush_byte_run(
+                                &bytebuf,
+                                eci,
+                                has_kanji,
+                                &mut enc_list,
+                                &mut sa_text,
+                            )
+                        {
+                            text_err = true;
                         }
                         bytebuf.clear();
                     }
@@ -6287,38 +6285,43 @@ impl qr_code_data_list {
                     j += 1;
                 }
 
-                if !err {
+                sa_raw.shrink_to_fit();
+                let data = if text_err {
+                    sa_raw.clone()
+                } else {
                     sa_text.shrink_to_fit();
-                    sa_raw.shrink_to_fit();
+                    sa_text
+                };
 
-                    if sa_size == 1 {
-                        // Single QR code - add it directly
-                        if let Some(mut sym) = component_syms.into_iter().next() {
-                            sym.data = sa_text;
-                            sym.raw_data = Some(sa_raw);
-                            sym.modifiers = fnc1;
-                            symbols.push(sym);
-                        }
-                    } else {
-                        // A structured-append group: one symbol standing for
-                        // the whole message, with the codes that make it up as
-                        // its components. If any of them is missing the text is
-                        // a fragment, and reporting a fragment as a complete QR
-                        // code gives a caller no way to tell — so the group is
-                        // reported as `Partial`, with the missing places held
-                        // by `Partial` components.
-                        let sa_type = if incomplete {
-                            SymbolType::Partial
-                        } else {
-                            SymbolType::QrCode
-                        };
-                        let mut sa_sym = Symbol::new(sa_type);
-                        sa_sym.components = component_syms;
-                        sa_sym.data = sa_text;
-                        sa_sym.raw_data = Some(sa_raw);
-                        sa_sym.modifiers = fnc1;
-                        symbols.push(sa_sym);
+                if sa_size == 1 {
+                    // Single QR code - add it directly
+                    if let Some(mut sym) = component_syms.into_iter().next() {
+                        sym.data = data;
+                        sym.raw_data = Some(sa_raw);
+                        sym.text_invalid = text_err;
+                        sym.modifiers = fnc1;
+                        symbols.push(sym);
                     }
+                } else {
+                    // A structured-append group: one symbol standing for
+                    // the whole message, with the codes that make it up as
+                    // its components. If any of them is missing the text is
+                    // a fragment, and reporting a fragment as a complete QR
+                    // code gives a caller no way to tell — so the group is
+                    // reported as `Partial`, with the missing places held
+                    // by `Partial` components.
+                    let sa_type = if incomplete {
+                        SymbolType::Partial
+                    } else {
+                        SymbolType::QrCode
+                    };
+                    let mut sa_sym = Symbol::new(sa_type);
+                    sa_sym.components = component_syms;
+                    sa_sym.data = data;
+                    sa_sym.raw_data = Some(sa_raw);
+                    sa_sym.text_invalid = text_err;
+                    sa_sym.modifiers = fnc1;
+                    symbols.push(sa_sym);
                 }
             }
         }
@@ -6521,7 +6524,7 @@ fn flush_byte_run(
     // An ECI designator names the character set outright. The spec says data
     // is then treated as coming from that set even in kanji mode.
     if let Some(enc) = eci {
-        let (text, _, had_errors) = enc.decode(bytebuf);
+        let (text, had_errors) = enc.decode_without_bom_handling(bytebuf);
         if had_errors {
             return false;
         }
@@ -6535,15 +6538,13 @@ fn flush_byte_run(
         // Data encoded in kanji mode means the byte segments are probably
         // Shift-JIS too.
         enc_list_mtf(enc_list, SHIFT_JIS);
-    } else if let Some(rest) = bytebuf.strip_prefix(UTF8_BOM) {
+    } else if let Some(rest) = bytebuf.strip_prefix(UTF8_BOM)
+        && let (text, false) = UTF_8.decode_without_bom_handling(rest)
+    {
         // UTF-8 is rarely announced with an ECI, so a BOM is the most reliable
-        // in-band signal for it. If the rest converts we are done: the run must
-        // *not* also go through the list below, or its text would be appended a
-        // second time.
-        let (text, _, had_errors) = UTF_8.decode(rest);
-        if had_errors {
-            return false;
-        }
+        // in-band signal for it. If the rest is not valid UTF-8 (e.g. arbitrary
+        // binary data that happens to start with EF BB BF), fall through rather
+        // than discarding the symbol.
         sa_text.extend_from_slice(text.as_bytes());
         enc_list_mtf(enc_list, UTF_8);
         return true;
@@ -6573,7 +6574,7 @@ fn flush_byte_run(
     }
 
     for &enc in &*enc_list {
-        let (text, _, had_errors) = enc.decode(bytebuf);
+        let (text, had_errors) = enc.decode_without_bom_handling(bytebuf);
         if !had_errors {
             sa_text.extend_from_slice(text.as_bytes());
             enc_list_mtf(enc_list, enc);
@@ -7717,5 +7718,131 @@ mod tests {
             let centers = qr_finder_find_crossings(&hclustered, &vclustered);
             assert_eq!(centers.len(), 2_000);
         }
+    }
+
+    #[test]
+    fn binary_payload_with_utf8_bom_or_bad_eci_keeps_raw_data() {
+        use qr_code_data_payload::{Bytes, ExtendedChannelInterpretation as Eci};
+
+        // Arbitrary binary starting with EF BB BF (UTF-8 BOM) followed by
+        // invalid UTF-8 must fall through to the catch-all rather than being
+        // discarded or losing bytes to BOM sniffing.
+        let bom_binary = vec![0xEF, 0xBB, 0xBF, 0xA4, 0xA4];
+        let list = qr_code_data_list {
+            qrdata: vec![qr_code_data {
+                entries: vec![qr_code_data_entry {
+                    payload: Bytes(bom_binary.clone()),
+                }],
+                ..Default::default()
+            }],
+        };
+        let symbols = list.extract_text();
+        assert_eq!(symbols.len(), 1);
+        assert_eq!(symbols[0].raw_data(), Some(bom_binary.as_slice()));
+        assert!(symbols[0].data_string().is_some_and(|s| !s.is_empty()));
+
+        // Leading FF FE must not be eaten as a UTF-16LE BOM.
+        let utf16_bom = vec![0xFF, 0xFE];
+        let list = qr_code_data_list {
+            qrdata: vec![qr_code_data {
+                entries: vec![qr_code_data_entry {
+                    payload: Bytes(utf16_bom.clone()),
+                }],
+                ..Default::default()
+            }],
+        };
+        let symbols = list.extract_text();
+        assert_eq!(symbols.len(), 1);
+        assert_eq!(symbols[0].raw_data(), Some(utf16_bom.as_slice()));
+        assert!(symbols[0].data_string().is_some_and(|s| !s.is_empty()));
+
+        // Explicit ECI 26 (UTF-8) with invalid UTF-8 bytes keeps raw_data and
+        // reports None for data_string().
+        let bad_utf8 = vec![0xFF, 0xFE, 0x80];
+        let list = qr_code_data_list {
+            qrdata: vec![qr_code_data {
+                entries: vec![
+                    qr_code_data_entry { payload: Eci(26) },
+                    qr_code_data_entry {
+                        payload: Bytes(bad_utf8.clone()),
+                    },
+                ],
+                ..Default::default()
+            }],
+        };
+        let symbols = list.extract_text();
+        assert_eq!(symbols.len(), 1);
+        assert_eq!(symbols[0].raw_data(), Some(bad_utf8.as_slice()));
+        assert_eq!(symbols[0].data_string(), None);
+
+        // Explicit ECI 5 (ISO-8859-3) with bytes C2 A5 (undefined in ISO-8859-3,
+        // even though they happen to be valid UTF-8 "¥") keeps raw_data and
+        // still reports None for data_string().
+        let utf8_but_bad_eci5 = vec![0xC2, 0xA5];
+        let list = qr_code_data_list {
+            qrdata: vec![qr_code_data {
+                entries: vec![
+                    qr_code_data_entry { payload: Eci(5) },
+                    qr_code_data_entry {
+                        payload: Bytes(utf8_but_bad_eci5.clone()),
+                    },
+                ],
+                ..Default::default()
+            }],
+        };
+        let symbols = list.extract_text();
+        assert_eq!(symbols.len(), 1);
+        assert_eq!(symbols[0].raw_data(), Some(utf8_but_bad_eci5.as_slice()));
+        assert_eq!(symbols[0].data_string(), None);
+    }
+
+    #[test]
+    fn structured_append_rejects_out_of_range_index() {
+        // Mode 3 (Struct) with sa_index=5, sa_size=2 (encoded as 1), parity=0.
+        // Bits: 0011 0101 0001 0000 0000 0000 => [0x35, 0x10, 0x00]
+        let mut parsed = qr_code_data::default();
+        assert_eq!(parsed.parse(1, &[0x35, 0x10, 0x00]), -1);
+
+        // Even if constructed directly, an entry with sa_index >= sa_size must
+        // not emit an empty Partial symbol.
+        let list = qr_code_data_list {
+            qrdata: vec![qr_code_data {
+                entries: vec![qr_code_data_entry {
+                    payload: qr_code_data_payload::Bytes(b"ab".to_vec()),
+                }],
+                sa_index: 5,
+                sa_size: 2,
+                ..Default::default()
+            }],
+        };
+        assert!(list.extract_text().is_empty());
+    }
+
+    #[test]
+    fn alignment_corner_projection_handles_large_coordinates() {
+        // Square QR (version 2, dim=25) at > 12,500 px (> 50,000 subpixels)
+        // where i32 multiplication p2[0] * p1[1] would overflow.
+        let dim = 25;
+        let base = 50_000;
+        let step = 400; // 100 px per module
+        let ul = [base, base];
+        let ur = [base + (dim - 1) * step, base];
+        let dl = [base, base + (dim - 1) * step];
+        let align = [base + (dim - 7) * step, base + (dim - 7) * step];
+        let expected_dr = (base + (dim - 1) * step, base + (dim - 1) * step);
+        assert_eq!(
+            qr_hom_project_alignment_to_corner(&[ul, ur, dl], &align, dim),
+            Ok(expected_dr)
+        );
+    }
+
+    #[test]
+    fn qr_reader_reset_reseeds_rng() {
+        let mut reader = QrReader::default();
+        let expected: u64 = reader.rng.random();
+        let _ = reader.rng.random::<u64>();
+        reader.reset();
+        let after_reset: u64 = reader.rng.random();
+        assert_eq!(after_reset, expected);
     }
 }
