@@ -584,12 +584,15 @@ fn parts(symbol: &Symbol) -> impl Iterator<Item = &Symbol> {
 /// structured-append group as the second with no more of its codes read.
 fn is_same_or_fragment(a: &Symbol, b: &Symbol) -> bool {
     let is_qr = |s: &Symbol| matches!(s.symbol_type(), SymbolType::QrCode | SymbolType::Partial);
-    let same_place = |(a, b): (&Symbol, &Symbol)| {
-        a.bounds().is_none_or(|bounds| {
-            let x = i64::from(bounds.x) + i64::from(bounds.width / 2);
-            let y = i64::from(bounds.y) + i64::from(bounds.height / 2);
-            outline_contains(b, x, y)
-        })
+    let holds_middle = |code: &Symbol, bounds: Bounds| {
+        let x = i64::from(bounds.x) + i64::from(bounds.width / 2);
+        let y = i64::from(bounds.y) + i64::from(bounds.height / 2);
+        outline_contains(code, x, y)
+    };
+    // Each holds the middle of the other, unlike a code inside a larger one.
+    let same_place = |(a, b): (&Symbol, &Symbol)| match (a.bounds(), b.bounds()) {
+        (Some(at), Some(bt)) => holds_middle(b, at) && holds_middle(a, bt),
+        (a, _) => a.is_none(),
     };
     is_qr(a)
         && is_qr(b)
@@ -873,6 +876,14 @@ mod tests {
         };
         let mut symbols = vec![diamond(0, 0)];
         add_local_symbol(&mut symbols, diamond(60, 60));
+        assert_eq!(symbols.len(), 2);
+
+        let inner = [(5, 5), (5, 9), (9, 9), (9, 5)];
+        let mut symbols = vec![symbol(SymbolType::QrCode, b"code", &inner)];
+        add_local_symbol(&mut symbols, code(0));
+        assert_eq!(symbols.len(), 2);
+        let mut symbols = vec![code(0)];
+        add_local_symbol(&mut symbols, symbol(SymbolType::QrCode, b"code", &inner));
         assert_eq!(symbols.len(), 2);
 
         let group = |symbol_type, data, xs: [Option<i32>; 2]| {
