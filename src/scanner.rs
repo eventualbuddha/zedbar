@@ -566,28 +566,36 @@ impl Scanner {
 }
 
 /// Adds a symbol read with a local mask, unless the same code was also read
-/// without one. A structured-append group takes the place of its fragment.
+/// without one. A structured-append group takes the place of its fragments.
 fn add_local_symbol(symbols: &mut Vec<Symbol>, local: Symbol) {
-    let same_place = |s: &Symbol| match (s.bounds(), local.bounds()) {
-        (Some(a), Some(b)) => bounds_intersect(&a, &b),
-        _ => true,
-    };
-    if symbols
-        .iter()
-        .any(|s| s.symbol_type() == local.symbol_type() && s.data == local.data && same_place(s))
-    {
-        return;
+    if !symbols.iter().any(|s| is_same_or_fragment(&local, s)) {
+        symbols.retain(|s| !is_same_or_fragment(s, &local));
+        symbols.push(local);
     }
-    let is_fragment = |s: &Symbol| {
-        s.symbol_type() == SymbolType::Partial
-            && s.components.len() == local.components.len()
-            && s.components
-                .iter()
-                .zip(&local.components)
-                .all(|(a, b)| a.pts.is_empty() || a.pts == b.pts)
+}
+
+/// The symbol and its components. Only the components of a structured-append
+/// group have positions.
+fn parts(symbol: &Symbol) -> impl Iterator<Item = &Symbol> {
+    std::iter::once(symbol).chain(&symbol.components)
+}
+
+/// Whether two symbols are the same QR code, or the first is the same
+/// structured-append group as the second with no more of its codes read.
+fn is_same_or_fragment(a: &Symbol, b: &Symbol) -> bool {
+    let is_qr = |s: &Symbol| matches!(s.symbol_type(), SymbolType::QrCode | SymbolType::Partial);
+    let same_place = |(a, b): (&Symbol, &Symbol)| {
+        a.bounds().is_none_or(|bounds| {
+            let x = i64::from(bounds.x) + i64::from(bounds.width / 2);
+            let y = i64::from(bounds.y) + i64::from(bounds.height / 2);
+            outline_contains(b, x, y)
+        })
     };
-    symbols.retain(|s| !is_fragment(s));
-    symbols.push(local);
+    is_qr(a)
+        && is_qr(b)
+        && a.components.len() == b.components.len()
+        && (a.data == b.data || !a.components.is_empty())
+        && parts(a).zip(parts(b)).all(same_place)
 }
 
 /// Whether the middle of a finder region is inside a symbol or one of its
@@ -595,27 +603,18 @@ fn add_local_symbol(symbols: &mut Vec<Symbol>, local: Symbol) {
 fn covers_middle(symbol: &Symbol, region: &FinderRegion) -> bool {
     let x = i64::from(region.x + region.width / 2);
     let y = i64::from(region.y + region.height / 2);
-    std::iter::once(symbol).chain(&symbol.components).any(|s| {
-        // The corners of a code are in order around it.
-        let turns = s
-            .pts
-            .iter()
-            .zip(s.pts.iter().cycle().skip(1))
-            .map(|(a, b)| {
-                let (ax, ay) = (i64::from(a.x), i64::from(a.y));
-                (i64::from(b.x) - ax) * (y - ay) - (i64::from(b.y) - ay) * (x - ax)
-            });
-        !s.pts.is_empty() && (turns.clone().all(|t| t >= 0) || turns.clone().all(|t| t <= 0))
-    })
+    parts(symbol).any(|s| outline_contains(s, x, y))
 }
 
-/// Whether two bounding boxes share any area.
-fn bounds_intersect(a: &Bounds, b: &Bounds) -> bool {
-    let apart = |a0: i32, a_len: u32, b0: i32, b_len: u32| {
-        i64::from(a0) + i64::from(a_len) <= i64::from(b0)
-            || i64::from(b0) + i64::from(b_len) <= i64::from(a0)
-    };
-    !apart(a.x, a.width, b.x, b.width) && !apart(a.y, a.height, b.y, b.height)
+/// Whether a point is inside the four corners of a QR code.
+fn outline_contains(code: &Symbol, x: i64, y: i64) -> bool {
+    // The corners are in order around the code.
+    let next = code.pts.iter().cycle().skip(1);
+    let turns = code.pts.iter().zip(next).map(|(a, b)| {
+        let (ax, ay) = (i64::from(a.x), i64::from(a.y));
+        (i64::from(b.x) - ax) * (y - ay) - (i64::from(b.y) - ay) * (x - ax)
+    });
+    !code.pts.is_empty() && (turns.clone().all(|t| t >= 0) || turns.clone().all(|t| t <= 0))
 }
 
 /// Whether a finder region and a symbol's bounding box share any area.
@@ -862,20 +861,41 @@ mod tests {
         add_local_symbol(&mut symbols, code(100));
         assert_eq!(symbols.len(), 2);
 
-        let mut fragment = symbol(SymbolType::Partial, b"a", &[]);
-        fragment.components = vec![
-            symbol(SymbolType::QrCode, b"", &square(200)),
-            symbol(SymbolType::Partial, b"", &[]),
-        ];
-        let mut group = symbol(SymbolType::QrCode, b"ab", &[]);
-        group.components = vec![
-            symbol(SymbolType::QrCode, b"", &square(200)),
-            symbol(SymbolType::QrCode, b"", &square(300)),
-        ];
-        let mut symbols = vec![fragment];
-        add_local_symbol(&mut symbols, group);
+        // The bounding boxes of these overlap, but not the codes.
+        let diamond = |x, y| {
+            let corners = [
+                (x + 50, y),
+                (x, y + 50),
+                (x + 50, y + 100),
+                (x + 100, y + 50),
+            ];
+            symbol(SymbolType::QrCode, b"code", &corners)
+        };
+        let mut symbols = vec![diamond(0, 0)];
+        add_local_symbol(&mut symbols, diamond(60, 60));
+        assert_eq!(symbols.len(), 2);
+
+        let group = |symbol_type, data, xs: [Option<i32>; 2]| {
+            let mut group = symbol(symbol_type, data, &[]);
+            group.components = xs
+                .map(|x| match x {
+                    Some(x) => symbol(SymbolType::QrCode, b"", &square(x)),
+                    None => symbol(SymbolType::Partial, b"", &[]),
+                })
+                .to_vec();
+            group
+        };
+        let fragment = |x| group(SymbolType::Partial, b"a", [Some(x), None]);
+        let whole = |x| group(SymbolType::QrCode, b"ab", [Some(x), Some(x + 100)]);
+        let mut symbols = vec![fragment(200)];
+        // A retry can shift the corners a little.
+        add_local_symbol(&mut symbols, whole(201));
         assert_eq!(symbols.len(), 1);
         assert_eq!(symbols[0].data, b"ab");
+        add_local_symbol(&mut symbols, fragment(202));
+        assert_eq!(symbols.len(), 1);
+        add_local_symbol(&mut symbols, whole(500));
+        assert_eq!(symbols.len(), 2);
     }
 
     #[test]

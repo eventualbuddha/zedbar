@@ -5424,6 +5424,9 @@ impl QrReader {
             regions.clear();
         }
 
+        // Local masks are drawn in another buffer of the same size.
+        drop(mask);
+
         // A page much lighter or darker than a small code sets the threshold
         // in place of the code.
         if self.decode_locally(&mut qrlist, &img.data, width, height) > 0 {
