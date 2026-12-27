@@ -1397,3 +1397,30 @@ fn test_tilted_page_of_many_codes() {
         symbols.iter().filter_map(|s| s.data_string()).collect();
     assert_eq!(texts.len(), 64);
 }
+
+/// A camera held at an angle makes the modules on the near side larger.
+#[test]
+fn test_large_versions_in_perspective() {
+    const MODULE: f32 = 6.0;
+    for version in [15, 25, 40] {
+        let version = qrcode::Version::Normal(version);
+        let code =
+            qrcode::QrCode::with_version("perspective", version, qrcode::EcLevel::M).unwrap();
+        let modules = code.width() as f32;
+        let size = (modules * MODULE * 1.5) as u32;
+        let page = image::GrayImage::from_fn(size, size, |x, y| {
+            let [x, y] = [x, y].map(|c| (c as f32 - size as f32 / 2.0) / (modules * MODULE));
+            let depth = 1.0 + 0.15 * y;
+            let [u, v] = [x, y].map(|c| (c / depth + 0.5) * modules);
+            let inside = (0.0..modules).contains(&u) && (0.0..modules).contains(&v);
+            let dark = inside && code[(u as usize, v as usize)] == qrcode::Color::Dark;
+            image::Luma([if dark { 0 } else { 255 }])
+        });
+
+        let mut image = Image::from_gray(page.as_raw(), size, size).unwrap();
+        let symbols = Scanner::new().scan(&mut image);
+        assert_eq!(symbols.len(), 1, "{version:?}");
+        let text = symbols.iter().next().unwrap().data_string();
+        assert_eq!(text, Some("perspective"), "{version:?}");
+    }
+}
