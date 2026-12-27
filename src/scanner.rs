@@ -365,6 +365,12 @@ impl Scanner {
             }
         }
 
+        // A code read with a local mask leaves its region for the retries.
+        finder_regions.retain(|region| {
+            !symbols
+                .iter()
+                .any(|s| is_2d(s.symbol_type()) && covers_middle(s, region))
+        });
         ScanResult::new(symbols, finder_regions)
     }
 
@@ -383,18 +389,19 @@ impl Scanner {
         derived: &mut Image,
         mapping: Mapping,
         symbols: &mut Vec<Symbol>,
-        wanted: impl Fn(&Symbol) -> bool,
+        wanted: impl FnMut(&Symbol) -> bool,
     ) -> bool {
         #[cfg(test)]
         self.rescanned
             .push(u64::from(derived.width()) * u64::from(derived.height()));
         let (mut found, _) = self.scanner.scan_image_2d(derived.as_mut_image());
         for sym in &mut found {
-            for pt in &mut sym.pts {
+            let components = sym.components.iter_mut().flat_map(|c| &mut c.pts);
+            for pt in sym.pts.iter_mut().chain(components) {
                 mapping.apply(pt);
             }
         }
-        let any_wanted = found.iter().any(wanted);
+        let any_wanted = found.iter().map(wanted).fold(false, |a, b| a | b);
         merge_symbols(symbols, found);
         any_wanted
     }
@@ -421,6 +428,7 @@ impl Scanner {
         retry(self, image, symbols);
         let recovered: Vec<Bounds> = symbols[before..]
             .iter()
+            .flat_map(parts)
             .filter_map(Symbol::bounds)
             .collect();
         finder_regions.retain(|region| !recovered.iter().any(|b| intersects(region, b)));
@@ -494,23 +502,35 @@ impl Scanner {
                 continue;
             };
 
-            // The padding may take in a code next to this one.
-            let in_region = |s: &Symbol| s.bounds().is_none_or(|b| intersects(&region, &b));
             retried += 1;
-            let decoded = SCALES.iter().any(|&scale| {
+            let mut decoded = false;
+            // The padding may take in a code next to this one, and a code read
+            // with a local mask may share the region with another.
+            let mut wanted = |s: &Symbol| {
+                let in_region = parts(s)
+                    .filter_map(Symbol::bounds)
+                    .any(|b| intersects(&region, &b));
+                decoded |= in_region;
+                in_region && !s.local_mask_only
+            };
+            for scale in SCALES {
                 let pixels = crop_area * u64::from(scale * scale);
                 if pixels > pixels_left.min(max_rescan_pixels) {
-                    return false;
+                    break;
                 }
                 pixels_left -= pixels;
                 let mapping = Mapping::upscaled_crop(scale, cx, cy);
-                if scale == 1 {
-                    return self.rescan(&mut crop, mapping, symbols, in_region);
+                let done = if scale == 1 {
+                    self.rescan(&mut crop, mapping, symbols, &mut wanted)
+                } else {
+                    crop.upscale(scale).is_some_and(|mut enlarged| {
+                        self.rescan(&mut enlarged, mapping, symbols, &mut wanted)
+                    })
+                };
+                if done {
+                    break;
                 }
-                crop.upscale(scale).is_some_and(|mut enlarged| {
-                    self.rescan(&mut enlarged, mapping, symbols, in_region)
-                })
-            });
+            }
             if !decoded {
                 unresolved.push(region);
             }
@@ -563,6 +583,25 @@ impl Scanner {
     fn retry_smoothed(&mut self, image: &Image, symbols: &mut Vec<Symbol>) {
         self.rescan(&mut image.smooth(), Mapping::IDENTITY, symbols, |_| true);
     }
+}
+
+/// The symbol and its components. Only the components of a structured-append
+/// group have positions.
+fn parts(symbol: &Symbol) -> impl Iterator<Item = &Symbol> {
+    std::iter::once(symbol).chain(&symbol.components)
+}
+
+/// Whether the middle of a finder region is inside a symbol's bounding box.
+fn covers_middle(symbol: &Symbol, region: &FinderRegion) -> bool {
+    let middle = FinderRegion {
+        x: region.x + region.width / 2,
+        y: region.y + region.height / 2,
+        width: 1,
+        height: 1,
+    };
+    parts(symbol)
+        .filter_map(Symbol::bounds)
+        .any(|b| intersects(&middle, &b))
 }
 
 /// Whether a finder region and a symbol's bounding box share any area.
@@ -820,6 +859,55 @@ mod tests {
         data.sort();
         assert_eq!(data, [&b"hello world 123"[..], b"near"]);
         assert!(unresolved.is_empty());
+    }
+
+    #[cfg(feature = "qrcode")]
+    #[test]
+    fn smoothing_is_tried_after_a_code_read_with_a_local_mask() {
+        let image = page_with_small_code(235, b"https://example.com/page");
+        let config = DecoderConfig::new()
+            .enable(crate::config::QrCode)
+            .retry_smoothed(true);
+        let mut scanner = Scanner::with_config(config);
+        let result = scanner.scan(&mut Image::from_gray(image.as_raw(), 1920, 1080).unwrap());
+        assert_eq!(result.symbols().len(), 1);
+        assert!(result.finder_regions().is_empty());
+        assert_eq!(scanner.rescanned, [1920 * 1080]);
+    }
+
+    /// The group's own symbol has no position, only its components do.
+    #[cfg(feature = "qrcode")]
+    #[test]
+    fn region_is_enlarged_despite_a_structured_append_group_in_its_padding() {
+        const SIDE: u32 = 3700;
+        let group = image::open("examples/test-qr-structured-append.png")
+            .unwrap()
+            .to_luma8();
+        let tiny = qrcode::QrCode::new(b"hello world 123")
+            .unwrap()
+            .render::<image::Luma<u8>>()
+            .module_dimensions(4, 4)
+            .build();
+        let tiny = image::imageops::resize(&tiny, 48, 48, image::imageops::FilterType::Triangle);
+        let (w, h) = (group.width() / 2, group.height() / 2);
+        let group = image::imageops::resize(&group, w, h, image::imageops::FilterType::Nearest);
+        let mut page = image::GrayImage::from_pixel(SIDE, SIDE, image::Luma([255]));
+        image::imageops::replace(&mut page, &group, 0, 0);
+        image::imageops::replace(&mut page, &tiny, i64::from(w) + 10, i64::from(h) + 10);
+        let image = Image::from_gray(page.as_raw(), SIDE, SIDE).unwrap();
+        // The padded crop starts at the top left of the page.
+        let region = FinderRegion {
+            x: w,
+            y: h,
+            width: 2 * w,
+            height: 2 * h,
+        };
+
+        let mut symbols = Vec::new();
+        let _ = retry_scanner().retry_regions(&image, &mut symbols, vec![region]);
+        assert_eq!(symbols.len(), 2);
+        let bounds = symbols[0].components()[0].bounds().unwrap();
+        assert!(bounds.x + (bounds.width as i32) < w as i32, "{bounds:?}");
     }
 
     #[cfg(feature = "qrcode")]

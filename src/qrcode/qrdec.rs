@@ -140,16 +140,21 @@ struct RegionBudget {
     /// What is left for the current region, across every scale and polarity it
     /// is scanned at, so that one cluttered region cannot take the whole pool.
     region: SearchBudget,
+    /// What is left for local masks in all regions together. They get none of
+    /// the pool, which the larger scales may need.
+    local: SearchBudget,
 }
 
 impl RegionBudget {
     const PER_REGION: u64 = 1024 * SearchBudget::ATTEMPT;
     const POOL: u64 = 4 * Self::PER_REGION;
+    const LOCAL: u64 = Self::PER_REGION;
 
     fn new() -> Self {
         Self {
             pool: SearchBudget(Self::POOL),
             region: SearchBudget(0),
+            local: SearchBudget(Self::LOCAL),
         }
     }
 
@@ -4762,7 +4767,8 @@ impl QrReader {
     #[cfg(test)]
     pub(crate) fn spent_and_limit(&self, ncenters: usize) -> (u64, u64) {
         let first_search = SearchBudget::for_image(ncenters).0;
-        let limit = first_search + 2 * (first_search / 4) + RegionBudget::POOL;
+        let limit =
+            first_search + 2 * (first_search / 4) + RegionBudget::POOL + RegionBudget::LOCAL;
         (self.total_spent, limit)
     }
 
@@ -5420,13 +5426,11 @@ impl QrReader {
         let mut symbols = qrlist.extract_text();
         if !symbols.is_empty() {
             if local_reads == qrlist.qrdata.len() {
+                // The regions stay, so that retries go as they would have
+                // without these codes.
                 for symbol in &mut symbols {
                     symbol.local_mask_only = true;
                 }
-                regions.retain(|&(x, y, w, h)| {
-                    let middle = [x + w / 2, y + h / 2].map(|p| (p as i32) << QR_FINDER_SUBPREC);
-                    !qrlist.covers(&middle)
-                });
             } else {
                 regions.clear();
             }
@@ -5460,9 +5464,10 @@ impl QrReader {
 
         let ncenters = searches.iter().map(|(centers, _)| centers.len()).max();
         let mut budget = match self.region_budget {
-            Some(budget) => budget.region,
+            Some(budget) => budget.local,
             None => SearchBudget(SearchBudget::for_image(ncenters.unwrap_or(0)).0 / 4),
         };
+        #[cfg(test)]
         let granted = budget.0;
 
         let image_window = window_logs(width, height, 0);
@@ -5530,13 +5535,12 @@ impl QrReader {
             }
         }
 
-        let spent = granted - budget.0;
-        if let Some(budget) = &mut self.region_budget {
-            budget.spend(spent);
+        if let Some(regions) = &mut self.region_budget {
+            regions.local = budget;
         }
         #[cfg(test)]
         {
-            self.total_spent += spent;
+            self.total_spent += granted - budget.0;
         }
         reads
     }
@@ -7744,18 +7748,18 @@ mod tests {
         assert_eq!(reader.decode_locally(&mut qrlist, &page, SIDE, SIDE), 0);
         assert_eq!(reader.total_spent, 256 * SearchBudget::ATTEMPT);
 
-        // Retries draw on what is left for the region.
+        // Retries have an allowance of their own.
         let mut reader = QrReader::default();
         reader.begin_regions();
         assert!(reader.next_region());
         let budget = reader.region_budget.as_mut().unwrap();
-        budget.spend(RegionBudget::PER_REGION - 10 * SearchBudget::ATTEMPT);
-        let pool = budget.pool.0;
+        budget.local = SearchBudget(10 * SearchBudget::ATTEMPT);
         reader.unread_searches.push(unreadable_triplets(300));
         assert_eq!(reader.decode_locally(&mut qrlist, &page, SIDE, SIDE), 0);
         let budget = reader.region_budget.unwrap();
-        assert_eq!(budget.region.0, 0);
-        assert_eq!(budget.pool.0, pool - 10 * SearchBudget::ATTEMPT);
+        assert_eq!(budget.local.0, 0);
+        assert_eq!(budget.region.0, RegionBudget::PER_REGION);
+        assert_eq!(budget.pool.0, RegionBudget::POOL);
     }
 
     #[test]
