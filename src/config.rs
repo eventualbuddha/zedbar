@@ -404,6 +404,9 @@ impl DecoderConfig {
     ///
     /// Higher density means more scan lines, which improves detection
     /// but increases processing time. A value of 1 means scan every line.
+    ///
+    /// When some QR codes seem to be left unread, the scanner looks for them
+    /// again at full density, whatever this is set to.
     pub fn scan_density(mut self, x: u32, y: u32) -> Self {
         assert!(x > 0, "x density must be > 0");
         assert!(y > 0, "y density must be > 0");
