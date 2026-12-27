@@ -420,9 +420,10 @@ impl DecoderConfig {
     ///
     /// When enabled, if the initial scan detects QR finder patterns but
     /// fails to decode the QR code (e.g. because it is too small), the
-    /// scanner will crop each undecoded region with padding, upscale it
-    /// at several resolutions, and re-scan. Decoded symbol coordinates
-    /// are mapped back to the original image frame.
+    /// scanner will crop each undecoded region with padding and re-scan it
+    /// at up to four times its size, within a limit on the pixels
+    /// re-scanned. Decoded symbol coordinates are mapped back to the
+    /// original image frame.
     ///
     /// Default: `false`.
     pub fn retry_undecoded_regions(mut self, enabled: bool) -> Self {

@@ -28,7 +28,7 @@ use crate::{
     decoder::{Modifier, QrFinderLine},
     image_data::ImageData,
     qrcode::{
-        binarize::binarize,
+        binarize::{binarize, window_logs},
         util::{qr_ihypot, qr_ilog, qr_isqrt},
     },
     symbol::{QrErrorCorrection, QrMetadata, QrMode, QrSegment, Symbol},
@@ -5334,30 +5334,26 @@ impl QrReader {
     /// Regions from different QR codes are kept separate.
     pub(crate) fn decode(&mut self, img: &mut ImageData) -> (Vec<Symbol>, Vec<BBox>) {
         let (width, height) = (img.width as usize, img.height as usize);
-        let mut lines = std::mem::take(&mut self.finder_lines).map(|l| l.lines);
-        let mask = LazyCell::new(|| binarize(&img.data, width, height));
+        let lines = std::mem::take(&mut self.finder_lines).map(|l| l.lines);
         let mut qrlist = qr_code_data_list::default();
 
-        let first = self.search_lines(lines.clone(), &mut qrlist, &mask, width, height, 1);
-        // Retries use only the first search's regions. Those found with the
-        // mask add few codes for the time they take.
+        let mask = LazyCell::new(|| binarize(&img.data, width, height, 0));
+        let first = self.search_with_mask(&lines, &mut qrlist, &mask, width, height);
         let mut regions = first.fail_regions;
 
-        // Noise in a photo adds edges that hide most of a finder's lines, but
-        // leaves its mask intact.
-        if first.finders_left {
-            let found = finder_lines_in_mask(&mask, width, height);
-            for (axis, (lines, found)) in lines.iter_mut().zip(found).enumerate() {
-                lines.extend(found);
-                lines.retain(|line| {
-                    let mut middle = line.pos;
-                    middle[axis] += line.len / 2;
-                    !qrlist.covers(&middle)
-                });
+        // Uneven light across a code can need a smaller binarization window.
+        if self.region_budget.is_some() && first.finders_left {
+            let mut window = window_logs(width, height, 0);
+            for shift in 1..=2 {
+                let smaller = window_logs(width, height, shift);
+                let spent = self.region_budget.is_some_and(|b| b.region.0 == 0);
+                if !qrlist.qrdata.is_empty() || smaller == window || spent {
+                    break;
+                }
+                window = smaller;
+                let mask = LazyCell::new(|| binarize(&img.data, width, height, shift));
+                self.search_with_mask(&lines, &mut qrlist, &mask, width, height);
             }
-            lines[0].sort_by_key(|l| (l.pos[1], l.pos[0]));
-            // Clutter that used up one budget is unlikely to reward another.
-            self.search_lines(lines, &mut qrlist, &mask, width, height, 4);
         }
 
         if qrlist.qrdata.is_empty() {
@@ -5369,6 +5365,41 @@ impl QrReader {
             regions.clear();
         }
         (symbols, regions)
+    }
+
+    /// Decode codes from the scan lines' finder lines, and if any finders are
+    /// left, again with those found in the mask added. Returns the outcome of
+    /// the first search.
+    fn search_with_mask(
+        &mut self,
+        lines: &[Vec<QrFinderLine>; 2],
+        qrlist: &mut qr_code_data_list,
+        mask: &LazyCell<Vec<u8>, impl FnOnce() -> Vec<u8>>,
+        width: usize,
+        height: usize,
+    ) -> LineSearch {
+        // Retries use only the first search's regions. Those found with the
+        // mask add few codes for the time they take.
+        let first = self.search_lines(lines.clone(), qrlist, mask, width, height, 1);
+
+        // Noise in a photo adds edges that hide most of a finder's lines, but
+        // leaves its mask intact.
+        if first.finders_left {
+            let mut lines = lines.clone();
+            let found = finder_lines_in_mask(mask, width, height);
+            for (axis, (lines, found)) in lines.iter_mut().zip(found).enumerate() {
+                lines.extend(found);
+                lines.retain(|line| {
+                    let mut middle = line.pos;
+                    middle[axis] += line.len / 2;
+                    !qrlist.covers(&middle)
+                });
+            }
+            lines[0].sort_by_key(|l| (l.pos[1], l.pos[0]));
+            // Clutter that used up one budget is unlikely to reward another.
+            self.search_lines(lines, qrlist, mask, width, height, 4);
+        }
+        first
     }
 
     /// Decode codes from one set of horizontal and vertical finder lines,
@@ -6695,7 +6726,7 @@ mod tests {
             .build();
         let width = gray.width() as i32;
         let height = gray.height() as i32;
-        let bin = binarize(gray.as_raw(), width as usize, height as usize);
+        let bin = binarize(gray.as_raw(), width as usize, height as usize, 0);
         // Four quiet-zone modules plus 3.5 modules to a finder center.
         let near = 15 * MODULE / 2;
         let far = near + (code.width() as i32 - 7) * MODULE;
@@ -6890,7 +6921,7 @@ mod tests {
     }
 
     fn binarized(gray: &[u8], w: i32, h: i32) -> Vec<u8> {
-        binarize(gray, w as usize, h as usize)
+        binarize(gray, w as usize, h as usize, 0)
     }
 
     /// The center of module `(u, v)` of a render with a four-module quiet
@@ -7089,7 +7120,7 @@ mod tests {
                     sample(x as f64 - fx(x as f64), y as f64 - fy(y as f64)).round() as u8;
             }
         }
-        let bin = binarize(&out, w as usize, h as usize);
+        let bin = binarize(&out, w as usize, h as usize, 0);
         // Solve x - fx(x) = source by fixed-point iteration.
         let forward = move |p: [i32; 2]| {
             let mut x = p[0] as f64;
@@ -7513,7 +7544,7 @@ mod tests {
             &mut qrlist,
             &mut arrange(code.to_vec()),
             0,
-            &binarize(&page, SIZE, SIZE),
+            &binarize(&page, SIZE, SIZE, 0),
             SIZE as i32,
             SIZE as i32,
             &mut Vec::new(),
