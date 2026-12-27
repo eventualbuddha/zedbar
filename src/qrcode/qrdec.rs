@@ -4507,9 +4507,11 @@ pub(crate) struct QrReader {
     budget: SearchBudget,
     /// Takes the place of a budget per image while region crops are scanned.
     region_budget: Option<RegionBudget>,
-    /// Centers of triplets that passed every check that does not read the
-    /// mask, but did not decode.
-    unread_triplets: Vec<[qr_finder_center; 3]>,
+    /// The current search's triplets that passed every check that does not
+    /// read the mask, but did not decode.
+    unread: Vec<[usize; 3]>,
+    /// The unread triplets of finished searches, with each search's centers.
+    unread_searches: Vec<(Vec<qr_finder_center>, Vec<[usize; 3]>)>,
     /// Work spent on every image so far, for tests to check the budgets by.
     #[cfg(test)]
     total_spent: u64,
@@ -4524,7 +4526,8 @@ impl Default for QrReader {
             timing_correction: true,
             budget: SearchBudget::for_image(0),
             region_budget: None,
-            unread_triplets: Vec::new(),
+            unread: Vec::new(),
+            unread_searches: Vec::new(),
             #[cfg(test)]
             total_spent: 0,
         }
@@ -4759,7 +4762,7 @@ impl QrReader {
     #[cfg(test)]
     pub(crate) fn spent_and_limit(&self, ncenters: usize) -> (u64, u64) {
         let first_search = SearchBudget::for_image(ncenters).0;
-        let limit = first_search + first_search / 4 + RegionBudget::POOL;
+        let limit = first_search + 2 * (first_search / 4) + RegionBudget::POOL;
         (self.total_spent, limit)
     }
 
@@ -5153,6 +5156,35 @@ impl QrReader {
         height: i32,
         triplet_fail_regions: &mut Vec<BBox>,
     ) {
+        // This may be a search inside a code that another search has read.
+        let outer = std::mem::take(&mut self.unread);
+        self.search_triplets(
+            qrlist,
+            _centers,
+            first_new,
+            img,
+            width,
+            height,
+            triplet_fail_regions,
+        );
+        let unread = std::mem::replace(&mut self.unread, outer);
+        if !unread.is_empty() {
+            self.unread_searches.push((_centers.to_vec(), unread));
+        }
+    }
+
+    /// The search of `match_centers`, which lists the triplets left unread.
+    #[allow(clippy::too_many_arguments)]
+    fn search_triplets(
+        &mut self,
+        qrlist: &mut qr_code_data_list,
+        _centers: &mut [qr_finder_center],
+        first_new: usize,
+        img: &[u8],
+        width: i32,
+        height: i32,
+        triplet_fail_regions: &mut Vec<BBox>,
+    ) {
         let mut mark = vec![0u8; _centers.len()];
 
         // The exhaustive search below is cubic, so among many centers it would
@@ -5247,8 +5279,7 @@ impl QrReader {
         let mut qrdata = qr_code_data::default();
         let attempt = self.try_configuration(&mut qrdata, img, width, height, _centers, triplet);
         if attempt == Err(Unread::Mask) {
-            self.unread_triplets
-                .push(triplet.map(|c| _centers[c].clone()));
+            self.unread.push(triplet);
         }
 
         if attempt.is_ok() {
@@ -5415,17 +5446,34 @@ impl QrReader {
         width: usize,
         height: usize,
     ) -> usize {
-        let mut triplets = std::mem::take(&mut self.unread_triplets);
-        triplets.sort_by_cached_key(|centers| {
-            let side = |i: usize, j: usize| qr_point_distance2(&centers[i].pos, &centers[j].pos);
-            side(0, 1).max(side(0, 2)).max(side(1, 2))
+        let mut searches = std::mem::take(&mut self.unread_searches);
+        let mut triplets: Vec<(usize, [usize; 3])> = Vec::new();
+        for (i, (_, unread)) in searches.iter().enumerate() {
+            triplets.extend(unread.iter().map(|&triplet| (i, triplet)));
+        }
+        triplets.sort_by_cached_key(|&(search, triplet)| {
+            let [a, b, c] = triplet.map(|i| searches[search].0[i].pos);
+            qr_point_distance2(&a, &b)
+                .max(qr_point_distance2(&a, &c))
+                .max(qr_point_distance2(&b, &c))
         });
+
+        let ncenters = searches.iter().map(|(centers, _)| centers.len()).max();
+        let mut budget = match self.region_budget {
+            Some(budget) => budget.region,
+            None => SearchBudget(SearchBudget::for_image(ncenters.unwrap_or(0)).0 / 4),
+        };
+        let granted = budget.0;
 
         let image_window = window_logs(width, height, 0);
         let mut pixels_left = width * height / LOCAL_MASK_SHARE;
         let mut mask = Vec::new();
         let mut reads = 0;
-        for mut centers in triplets {
+        for (search, triplet) in triplets {
+            if budget.0 == 0 {
+                break;
+            }
+            let centers = triplet.map(|i| &searches[search].0[i]);
             if centers.iter().any(|center| qrlist.covers(&center.pos)) {
                 continue;
             }
@@ -5440,7 +5488,7 @@ impl QrReader {
             // The code lies within the centers and the three points that
             // complete a parallelogram with them, plus half a finder and the
             // quiet zone.
-            let [a, b, c] = centers.each_ref().map(|center| center.pos);
+            let [a, b, c] = centers.map(|center| center.pos);
             let margin = 8 * module;
             let span = |axis: usize, len: usize| {
                 let [a, b, c] = [a, b, c].map(|p| i64::from(p[axis]));
@@ -5451,23 +5499,28 @@ impl QrReader {
                 low..high
             };
             let (xs, ys) = (span(0, width), span(1, height));
-            let pixels = xs.len() * ys.len();
-            if pixels == 0 || pixels > pixels_left {
+            // Binarizing a region reads half a window more on each side.
+            let pixels = (xs.len() + (1 << window.0)) * (ys.len() + (1 << window.1));
+            if xs.is_empty() || ys.is_empty() || pixels > pixels_left {
                 continue;
             }
             pixels_left -= pixels;
+            budget.spend(SearchBudget::ATTEMPT);
 
-            // Light wherever no triplet has been binarized.
+            // Light everywhere but around the current triplet.
             if mask.is_empty() {
                 mask = vec![0; width * height];
             }
+            let (rows, columns) = (ys.clone(), xs.clone());
             binarize_region(gray, width, height, xs, ys, window, &mut mask);
             let mut qrdata = qr_code_data::default();
             let (w, h) = (width as i32, height as i32);
-            if self
-                .try_configuration(&mut qrdata, &mask, w, h, &mut centers, [0, 1, 2])
-                .is_ok()
-            {
+            let centers = &mut searches[search].0;
+            let attempt = self.try_configuration(&mut qrdata, &mask, w, h, centers, triplet);
+            for y in rows {
+                mask[y * width..][columns.clone()].fill(0);
+            }
+            if attempt.is_ok() {
                 for point in qrdata.bbox.as_mut_slice() {
                     point[0] >>= QR_FINDER_SUBPREC;
                     point[1] >>= QR_FINDER_SUBPREC;
@@ -5475,6 +5528,15 @@ impl QrReader {
                 qrlist.qrdata.push(qrdata);
                 reads += 1;
             }
+        }
+
+        let spent = granted - budget.0;
+        if let Some(budget) = &mut self.region_budget {
+            budget.spend(spent);
+        }
+        #[cfg(test)]
+        {
+            self.total_spent += spent;
         }
         reads
     }
@@ -7662,6 +7724,50 @@ mod tests {
             &mut Vec::new(),
         );
         qrlist.qrdata.len() == 1
+    }
+
+    /// Unread triplets that all fit a code in a blank page.
+    fn unreadable_triplets(count: usize) -> (Vec<qr_finder_center>, Vec<[usize; 3]>) {
+        let far = NOISE_MODULE * 14;
+        let centers = [[60, 60], [60 + far, 60], [60, 60 + far]].map(noise_center);
+        (centers.to_vec(), vec![[0, 1, 2]; count])
+    }
+
+    #[test]
+    fn local_masks_stay_within_their_budgets() {
+        const SIDE: usize = 4000;
+        let page = vec![255; SIDE * SIDE];
+        let mut qrlist = qr_code_data_list::default();
+
+        let mut reader = QrReader::default();
+        reader.unread_searches.push(unreadable_triplets(300));
+        assert_eq!(reader.decode_locally(&mut qrlist, &page, SIDE, SIDE), 0);
+        assert_eq!(reader.total_spent, 256 * SearchBudget::ATTEMPT);
+
+        // Retries draw on what is left for the region.
+        let mut reader = QrReader::default();
+        reader.begin_regions();
+        assert!(reader.next_region());
+        let budget = reader.region_budget.as_mut().unwrap();
+        budget.spend(RegionBudget::PER_REGION - 10 * SearchBudget::ATTEMPT);
+        let pool = budget.pool.0;
+        reader.unread_searches.push(unreadable_triplets(300));
+        assert_eq!(reader.decode_locally(&mut qrlist, &page, SIDE, SIDE), 0);
+        let budget = reader.region_budget.unwrap();
+        assert_eq!(budget.region.0, 0);
+        assert_eq!(budget.pool.0, pool - 10 * SearchBudget::ATTEMPT);
+    }
+
+    #[test]
+    fn local_masks_count_the_pixels_around_them() {
+        const SIDE: usize = 1000;
+        let page = vec![255; SIDE * SIDE];
+        let mut reader = QrReader::default();
+        reader.unread_searches.push(unreadable_triplets(300));
+        let _ = reader.decode_locally(&mut qr_code_data_list::default(), &page, SIDE, SIDE);
+        let attempts = reader.total_spent / SearchBudget::ATTEMPT;
+        // The codes alone would leave room for 22.
+        assert_eq!(attempts, 18);
     }
 
     const NOISE_MODULE: i32 = 4;

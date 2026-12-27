@@ -317,6 +317,8 @@ impl Scanner {
     /// and then quarter size and re-scanned, which recovers codes in photos
     /// of screens whose pixel grid defeats finder detection at full
     /// resolution. The same symbol filter and coordinate mapping apply.
+    /// A code too small to be read with the light of the whole image doesn't
+    /// count as found here, since larger ones may still be missing.
     ///
     /// When [`DecoderConfig::retry_smoothed`] is enabled, still no QR or SQ
     /// code has been found, and an undecoded finder region remains, the
@@ -368,7 +370,7 @@ impl Scanner {
 
     /// Scan a derived image and add the QR and SQ codes it yields, with
     /// their coordinates carried back to the original frame. Returns whether
-    /// it yielded any.
+    /// it yielded any that is `wanted`.
     ///
     /// The linear decoders are left out: every retry is driven by QR finder
     /// patterns, and a derived image carries no detail they did not already
@@ -376,21 +378,25 @@ impl Scanner {
     /// the image, which is how a short read happens. Interleaved 2 of 5 is
     /// the clearest case: any even-length substring of one is itself a valid
     /// symbol.
-    fn rescan(&mut self, derived: &mut Image, mapping: Mapping, symbols: &mut Vec<Symbol>) -> bool {
+    fn rescan(
+        &mut self,
+        derived: &mut Image,
+        mapping: Mapping,
+        symbols: &mut Vec<Symbol>,
+        wanted: impl Fn(&Symbol) -> bool,
+    ) -> bool {
         #[cfg(test)]
         self.rescanned
             .push(u64::from(derived.width()) * u64::from(derived.height()));
         let (mut found, _) = self.scanner.scan_image_2d(derived.as_mut_image());
-        if found.is_empty() {
-            return false;
-        }
         for sym in &mut found {
             for pt in &mut sym.pts {
                 mapping.apply(pt);
             }
         }
+        let any_wanted = found.iter().any(wanted);
         merge_symbols(symbols, found);
-        true
+        any_wanted
     }
 
     /// Run a whole-image retry, which exists to find a code the earlier
@@ -404,11 +410,10 @@ impl Scanner {
         finder_regions: &mut Vec<FinderRegion>,
         retry: fn(&mut Self, &Image, &mut Vec<Symbol>),
     ) {
-        // Codes read from local masks count only once no region is left.
-        let all_located = finder_regions.is_empty();
+        // A small code read with a local mask says nothing about the others.
         if symbols
             .iter()
-            .any(|s| is_2d(s.symbol_type()) && (all_located || !s.local_mask_only))
+            .any(|s| is_2d(s.symbol_type()) && !s.local_mask_only)
         {
             return;
         }
@@ -489,6 +494,8 @@ impl Scanner {
                 continue;
             };
 
+            // The padding may take in a code next to this one.
+            let in_region = |s: &Symbol| s.bounds().is_none_or(|b| intersects(&region, &b));
             retried += 1;
             let decoded = SCALES.iter().any(|&scale| {
                 let pixels = crop_area * u64::from(scale * scale);
@@ -498,10 +505,11 @@ impl Scanner {
                 pixels_left -= pixels;
                 let mapping = Mapping::upscaled_crop(scale, cx, cy);
                 if scale == 1 {
-                    return self.rescan(&mut crop, mapping, symbols);
+                    return self.rescan(&mut crop, mapping, symbols, in_region);
                 }
-                crop.upscale(scale)
-                    .is_some_and(|mut enlarged| self.rescan(&mut enlarged, mapping, symbols))
+                crop.upscale(scale).is_some_and(|mut enlarged| {
+                    self.rescan(&mut enlarged, mapping, symbols, in_region)
+                })
             });
             if !decoded {
                 unresolved.push(region);
@@ -513,7 +521,8 @@ impl Scanner {
     }
 
     /// Re-scan the image at half and quarter size, keeping any QR or SQ
-    /// codes found. Stops at the first size that decodes one.
+    /// codes found. Stops at the first size that decodes one without a local
+    /// mask.
     fn retry_downscaled(&mut self, image: &Image, symbols: &mut Vec<Symbol>) {
         // A photographed QR module spans several pixels, so halving a large
         // image keeps the code decodable while the screen's pixel grid
@@ -541,7 +550,8 @@ impl Scanner {
             offset += 2 * scale;
             scale *= 2;
 
-            if self.rescan(&mut smaller, Mapping::downscaled(scale, offset), symbols) {
+            let mapping = Mapping::downscaled(scale, offset);
+            if self.rescan(&mut smaller, mapping, symbols, |s| !s.local_mask_only) {
                 return;
             }
             current = Some(smaller);
@@ -551,7 +561,7 @@ impl Scanner {
     /// Re-scan a smoothed copy of the image, keeping any QR or SQ codes
     /// found. Smoothing keeps the image size, so coordinates carry over.
     fn retry_smoothed(&mut self, image: &Image, symbols: &mut Vec<Symbol>) {
-        self.rescan(&mut image.smooth(), Mapping::IDENTITY, symbols);
+        self.rescan(&mut image.smooth(), Mapping::IDENTITY, symbols, |_| true);
     }
 }
 
@@ -572,11 +582,12 @@ fn is_2d(sym: SymbolType) -> bool {
 /// Append the retry's symbols that the earlier passes did not already find.
 fn merge_symbols(symbols: &mut Vec<Symbol>, retry_symbols: Vec<Symbol>) {
     for sym in retry_symbols {
-        if !symbols
-            .iter()
-            .any(|s| s.symbol_type() == sym.symbol_type() && s.data == sym.data)
+        match symbols
+            .iter_mut()
+            .find(|s| s.symbol_type() == sym.symbol_type() && s.data == sym.data)
         {
-            symbols.push(sym);
+            Some(known) => known.local_mask_only &= sym.local_mask_only,
+            None => symbols.push(sym),
         }
     }
 }
@@ -731,6 +742,84 @@ mod tests {
             .collect();
         data.sort();
         assert_eq!(data, [&b"https://example.com/page"[..], b"inverted"]);
+    }
+
+    #[cfg(feature = "qrcode")]
+    #[test]
+    fn downscaling_goes_on_after_a_code_read_with_a_local_mask() {
+        const SIDE: u32 = 2400;
+        let render = |payload: &[u8], module, dark, light| {
+            qrcode::QrCode::new(payload)
+                .unwrap()
+                .render::<image::Luma<u8>>()
+                .module_dimensions(module, module)
+                .dark_color(image::Luma([dark]))
+                .light_color(image::Luma([light]))
+                .build()
+        };
+        // Halving the image leaves a stripe that hides this code's finders.
+        let mut striped = render(b"striped", 32, 30, 235);
+        for (_, y, pixel) in striped.enumerate_pixels_mut() {
+            let (base, gain) = if y % 8 < 4 { (0.0, 0.45) } else { (110.0, 0.6) };
+            pixel[0] = (base + gain * f32::from(pixel[0])) as u8;
+        }
+        let small = render(b"small", 7, 25, 212);
+        let mut page = image::GrayImage::from_pixel(SIDE, SIDE, image::Luma([235]));
+        image::imageops::replace(&mut page, &striped, 100, 100);
+        image::imageops::replace(&mut page, &small, 1800, 1800);
+        let image = Image::from_gray(page.as_raw(), SIDE, SIDE).unwrap();
+
+        let mut scanner = Scanner::with_config(DecoderConfig::new().enable(crate::config::QrCode));
+        let half = scanner.scan(&mut image.downscale(2).unwrap());
+        assert_eq!(half.symbols().len(), 1);
+        assert!(half.symbols()[0].local_mask_only);
+
+        // The first scan's reading of the small code changes nothing.
+        let mut symbols: Vec<_> = half.into_iter().collect();
+        scanner.retry_whole_image(
+            &image,
+            &mut symbols,
+            &mut Vec::new(),
+            Scanner::retry_downscaled,
+        );
+        let mut data: Vec<_> = symbols.into_iter().map(|symbol| symbol.data).collect();
+        data.sort();
+        assert_eq!(data, [&b"small"[..], b"striped"]);
+    }
+
+    #[cfg(feature = "qrcode")]
+    #[test]
+    fn region_is_enlarged_despite_a_code_in_its_padding() {
+        let render = |payload: &[u8], module| {
+            qrcode::QrCode::new(payload)
+                .unwrap()
+                .render::<image::Luma<u8>>()
+                .module_dimensions(module, module)
+                .build()
+        };
+        let tiny = image::imageops::resize(
+            &render(b"hello world 123", 4),
+            48,
+            48,
+            image::imageops::FilterType::Triangle,
+        );
+        let mut page = image::GrayImage::from_pixel(800, 800, image::Luma([255]));
+        image::imageops::replace(&mut page, &tiny, 300, 300);
+        image::imageops::replace(&mut page, &render(b"near", 3), 390, 300);
+        let image = Image::from_gray(page.as_raw(), 800, 800).unwrap();
+        let region = FinderRegion {
+            x: 220,
+            y: 270,
+            width: 160,
+            height: 120,
+        };
+
+        let mut symbols = Vec::new();
+        let unresolved = retry_scanner().retry_regions(&image, &mut symbols, vec![region]);
+        let mut data: Vec<_> = symbols.into_iter().map(|symbol| symbol.data).collect();
+        data.sort();
+        assert_eq!(data, [&b"hello world 123"[..], b"near"]);
+        assert!(unresolved.is_empty());
     }
 
     #[cfg(feature = "qrcode")]
