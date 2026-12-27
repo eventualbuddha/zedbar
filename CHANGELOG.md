@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.8.3](https://github.com/eventualbuddha/zedbar/compare/v0.8.2...v0.8.3) (2026-12-27)
+
+
+### Bug Fixes
+
+* **image,wasm:** cap WASM decode limits and avoid extra image copies ([30b850f](https://github.com/eventualbuddha/zedbar/commit/30b850f5df56cae1d49c97f1ef68235fd27c27b4))
+* **image,wasm:** cap WASM decode limits and avoid extra image copies ([ec1d948](https://github.com/eventualbuddha/zedbar/commit/ec1d948776acdea0ad969dcc53500675a47bda70))
+* **qrcode:** find QR codes whose finder patterns are hidden by noise ([a2ae40a](https://github.com/eventualbuddha/zedbar/commit/a2ae40a008c6f23b9fdbeaa0b9c2cbf1186bb013))
+* **qrcode:** preserve raw binary payloads, re-seed RNG, and harden projection ([#106](https://github.com/eventualbuddha/zedbar/issues/106)) ([f59ca3d](https://github.com/eventualbuddha/zedbar/commit/f59ca3d736408cf56428cb8843458ebe9ab11ec0))
+
 ## [0.8.2](https://github.com/eventualbuddha/zedbar/compare/v0.8.1...v0.8.2) (2026-12-27)
 
 
