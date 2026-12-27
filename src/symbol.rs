@@ -73,9 +73,6 @@ pub struct Symbol {
     pub(crate) components: Vec<Symbol>,
     pub(crate) quality: i32,
     pub(crate) qr_metadata: Option<QrMetadata>,
-    /// Whether every QR code of the scan, this one included, was read from a
-    /// local mask. Passes that run when nothing was read still run then.
-    pub(crate) local_mask_only: bool,
 }
 
 // Internal API

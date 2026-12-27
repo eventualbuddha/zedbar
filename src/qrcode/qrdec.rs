@@ -4517,6 +4517,9 @@ pub(crate) struct QrReader {
     unread: Vec<[usize; 3]>,
     /// The unread triplets of finished searches, with each search's centers.
     unread_searches: Vec<(Vec<qr_finder_center>, Vec<[usize; 3]>)>,
+    /// The symbols of each scan that read a code with a local mask, until
+    /// they are taken. `decode` returns only what it read without one.
+    pub(crate) local_symbols: Vec<Symbol>,
     /// Work spent on every image so far, for tests to check the budgets by.
     #[cfg(test)]
     total_spent: u64,
@@ -4533,6 +4536,7 @@ impl Default for QrReader {
             region_budget: None,
             unread: Vec::new(),
             unread_searches: Vec::new(),
+            local_symbols: Vec::new(),
             #[cfg(test)]
             total_spent: 0,
         }
@@ -5415,26 +5419,18 @@ impl QrReader {
             }
         }
 
+        let symbols = qrlist.extract_text();
+        if !symbols.is_empty() {
+            regions.clear();
+        }
+
         // A page much lighter or darker than a small code sets the threshold
         // in place of the code.
-        let local_reads = self.decode_locally(&mut qrlist, &img.data, width, height);
+        if self.decode_locally(&mut qrlist, &img.data, width, height) > 0 {
+            self.local_symbols.extend(qrlist.extract_text());
+        }
 
-        if qrlist.qrdata.is_empty() {
-            debug_assert!(regions.len() <= MAX_FAIL_REGIONS);
-            return (Vec::new(), regions);
-        }
-        let mut symbols = qrlist.extract_text();
-        if !symbols.is_empty() {
-            if local_reads == qrlist.qrdata.len() {
-                // The regions stay, so that retries go as they would have
-                // without these codes.
-                for symbol in &mut symbols {
-                    symbol.local_mask_only = true;
-                }
-            } else {
-                regions.clear();
-            }
-        }
+        debug_assert!(regions.len() <= MAX_FAIL_REGIONS);
         (symbols, regions)
     }
 
