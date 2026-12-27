@@ -755,8 +755,15 @@ https://zh.qr-code-generator.com
             .decode()
             .expect("Failed to decode image");
 
+        // At this size the code is too small for a plain scan.
         let gray = img.to_luma8();
-        let (width, height) = gray.dimensions();
+        let (width, height) = (gray.width() * 3 / 4, gray.height() * 3 / 4);
+        let gray = ::image::imageops::resize(
+            &gray,
+            width,
+            height,
+            ::image::imageops::FilterType::Triangle,
+        );
 
         let mut zedbar_img =
             Image::from_gray(gray.as_raw(), width, height).expect("Failed to create zedbar image");

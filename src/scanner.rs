@@ -404,7 +404,12 @@ impl Scanner {
         finder_regions: &mut Vec<FinderRegion>,
         retry: fn(&mut Self, &Image, &mut Vec<Symbol>),
     ) {
-        if symbols.iter().any(|s| is_2d(s.symbol_type())) {
+        // Codes read from local masks count only once no region is left.
+        let all_located = finder_regions.is_empty();
+        if symbols
+            .iter()
+            .any(|s| is_2d(s.symbol_type()) && (all_located || !s.local_mask_only))
+        {
             return;
         }
         let before = symbols.len();
@@ -646,6 +651,86 @@ mod tests {
         let retry_res = retry.scan(&mut Image::from_gray(&raw, w, h).unwrap());
         assert_eq!(retry_res.symbols().len(), 1);
         assert_eq!(retry_res.symbols()[0].data, b"hello world 123");
+    }
+
+    /// A page with a small code on a light grey card at (700, 200).
+    #[cfg(feature = "qrcode")]
+    fn page_with_small_code(page: u8, payload: &[u8]) -> image::GrayImage {
+        let card = qrcode::QrCode::new(payload)
+            .unwrap()
+            .render::<image::Luma<u8>>()
+            .module_dimensions(3, 3)
+            .dark_color(image::Luma([25]))
+            .light_color(image::Luma([212]))
+            .build();
+        let mut image = image::GrayImage::from_pixel(1920, 1080, image::Luma([page]));
+        image::imageops::replace(&mut image, &card, 700, 200);
+        image
+    }
+
+    #[cfg(feature = "qrcode")]
+    #[test]
+    fn plain_scan_reads_a_small_code_on_a_dark_or_white_page() {
+        for page in [12, 120, 235] {
+            let image = page_with_small_code(page, b"https://example.com/page");
+            let mut scanner =
+                Scanner::with_config(DecoderConfig::new().enable(crate::config::QrCode));
+            let result = scanner.scan(&mut Image::from_gray(image.as_raw(), 1920, 1080).unwrap());
+            assert_eq!(result.symbols().len(), 1, "page of {page}");
+            assert_eq!(result.symbols()[0].data, b"https://example.com/page");
+            assert!(result.finder_regions().is_empty(), "page of {page}");
+        }
+    }
+
+    #[cfg(feature = "qrcode")]
+    #[test]
+    fn region_retries_follow_a_code_read_with_a_local_mask() {
+        let mut image = page_with_small_code(235, b"https://example.com/page");
+        let tiny = qrcode::QrCode::new(b"hello world 123")
+            .unwrap()
+            .render::<image::Luma<u8>>()
+            .module_dimensions(4, 4)
+            .build();
+        let tiny = image::imageops::resize(&tiny, 48, 48, image::imageops::FilterType::Triangle);
+        image::imageops::replace(&mut image, &tiny, 1200, 700);
+        let mut image = Image::from_gray(image.as_raw(), 1920, 1080).unwrap();
+
+        let plain = Scanner::with_config(DecoderConfig::new().enable(crate::config::QrCode))
+            .scan(&mut image);
+        assert_eq!(plain.symbols().len(), 1);
+        assert_eq!(plain.finder_regions().len(), 1);
+
+        let mut data: Vec<_> = retry_scanner()
+            .scan(&mut image)
+            .into_iter()
+            .map(|symbol| symbol.data)
+            .collect();
+        data.sort();
+        assert_eq!(data, [&b"hello world 123"[..], b"https://example.com/page"]);
+    }
+
+    #[cfg(feature = "qrcode")]
+    #[test]
+    fn inverted_image_is_tried_after_a_code_read_with_a_local_mask() {
+        let mut image = page_with_small_code(235, b"https://example.com/page");
+        let mut inverted = qrcode::QrCode::new(b"inverted")
+            .unwrap()
+            .render::<image::Luma<u8>>()
+            .module_dimensions(6, 6)
+            .build();
+        image::imageops::invert(&mut inverted);
+        image::imageops::replace(&mut image, &inverted, 1200, 600);
+
+        let config = DecoderConfig::new()
+            .enable(crate::config::QrCode)
+            .test_inverted(true);
+        let mut data: Vec<_> = Scanner::with_config(config)
+            .scan(&mut Image::from_gray(image.as_raw(), 1920, 1080).unwrap())
+            .into_iter()
+            .map(|symbol| symbol.data)
+            .collect();
+        data.sort();
+        assert_eq!(data, [&b"https://example.com/page"[..], b"inverted"]);
     }
 
     #[cfg(feature = "qrcode")]

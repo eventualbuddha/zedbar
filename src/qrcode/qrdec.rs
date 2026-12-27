@@ -28,7 +28,7 @@ use crate::{
     decoder::{Modifier, QrFinderLine},
     image_data::ImageData,
     qrcode::{
-        binarize::{binarize, window_logs},
+        binarize::{binarize, binarize_region, window_logs},
         util::{qr_ihypot, qr_ilog, qr_isqrt},
     },
     symbol::{QrErrorCorrection, QrMetadata, QrMode, QrSegment, Symbol},
@@ -4507,6 +4507,9 @@ pub(crate) struct QrReader {
     budget: SearchBudget,
     /// Takes the place of a budget per image while region crops are scanned.
     region_budget: Option<RegionBudget>,
+    /// Centers of triplets that passed every check that does not read the
+    /// mask, but did not decode.
+    unread_triplets: Vec<[qr_finder_center; 3]>,
     /// Work spent on every image so far, for tests to check the budgets by.
     #[cfg(test)]
     total_spent: u64,
@@ -4521,10 +4524,23 @@ impl Default for QrReader {
             timing_correction: true,
             budget: SearchBudget::for_image(0),
             region_budget: None,
+            unread_triplets: Vec::new(),
             #[cfg(test)]
             total_spent: 0,
         }
     }
+}
+
+/// Local masks may cover at most one pixel in this many of the image's.
+const LOCAL_MASK_SHARE: usize = 2;
+
+/// Why three finder centers did not decode as one code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unread {
+    /// The centers rule a code out, whatever the mask holds.
+    Geometry,
+    /// The centers fit a code, but reading it from the mask failed.
+    Mask,
 }
 
 /// What came of searching one set of finder lines.
@@ -4867,7 +4883,8 @@ impl QrReader {
         _height: i32,
         centers: &mut [qr_finder_center],
         centers_indexes: [usize; 3],
-    ) -> i32 {
+    ) -> Result<i32, Unread> {
+        let mut unread = Unread::Geometry;
         let mut ci: [usize; 7] = [0; 7];
         let mut maxd: u32;
 
@@ -4882,7 +4899,7 @@ impl QrReader {
 
         // Colinear points can't be the corners of a quadrilateral
         if ccw == 0 {
-            return -1;
+            return Err(unread);
         }
 
         // Include a few extra copies of the cyclical list to avoid mods
@@ -4974,6 +4991,7 @@ impl QrReader {
 
             // If we made it this far, upgrade the affine homography to a full
             // homography
+            unread = Unread::Mask;
             if qr_hom_fit(
                 &mut hom,
                 &mut ul,
@@ -5107,10 +5125,10 @@ impl QrReader {
                 }
             }
 
-            return ur_version;
+            return Ok(ur_version);
         }
 
-        -1
+        Err(unread)
     }
 
     /// Add a found finder line to the reader's line list
@@ -5227,9 +5245,13 @@ impl QrReader {
     ) {
         let [i, j, k] = triplet;
         let mut qrdata = qr_code_data::default();
-        let version = self.try_configuration(&mut qrdata, img, width, height, _centers, triplet);
+        let attempt = self.try_configuration(&mut qrdata, img, width, height, _centers, triplet);
+        if attempt == Err(Unread::Mask) {
+            self.unread_triplets
+                .push(triplet.map(|c| _centers[c].clone()));
+        }
 
-        if version >= 0 {
+        if attempt.is_ok() {
             // Convert the bounding box we're returning to the user to normal
             // image coordinates
             for point in qrdata.bbox.as_mut_slice() {
@@ -5356,15 +5378,105 @@ impl QrReader {
             }
         }
 
+        // A page much lighter or darker than a small code sets the threshold
+        // in place of the code.
+        let local_reads = self.decode_locally(&mut qrlist, &img.data, width, height);
+
         if qrlist.qrdata.is_empty() {
             debug_assert!(regions.len() <= MAX_FAIL_REGIONS);
             return (Vec::new(), regions);
         }
-        let symbols = qrlist.extract_text();
+        let mut symbols = qrlist.extract_text();
         if !symbols.is_empty() {
-            regions.clear();
+            if local_reads == qrlist.qrdata.len() {
+                for symbol in &mut symbols {
+                    symbol.local_mask_only = true;
+                }
+                regions.retain(|&(x, y, w, h)| {
+                    let middle = [x + w / 2, y + h / 2].map(|p| (p as i32) << QR_FINDER_SUBPREC);
+                    !qrlist.covers(&middle)
+                });
+            } else {
+                regions.clear();
+            }
         }
         (symbols, regions)
+    }
+
+    /// Retries the unread triplets, smallest first, each against a mask of
+    /// its surroundings made with a window of 4 to 8 of its modules: wider
+    /// than the core of a finder, and reaching no further from the code than
+    /// its quiet zone, so that the page has no part in the threshold. Returns
+    /// the number of codes read.
+    fn decode_locally(
+        &mut self,
+        qrlist: &mut qr_code_data_list,
+        gray: &[u8],
+        width: usize,
+        height: usize,
+    ) -> usize {
+        let mut triplets = std::mem::take(&mut self.unread_triplets);
+        triplets.sort_by_cached_key(|centers| {
+            let side = |i: usize, j: usize| qr_point_distance2(&centers[i].pos, &centers[j].pos);
+            side(0, 1).max(side(0, 2)).max(side(1, 2))
+        });
+
+        let image_window = window_logs(width, height, 0);
+        let mut pixels_left = width * height / LOCAL_MASK_SHARE;
+        let mut mask = Vec::new();
+        let mut reads = 0;
+        for mut centers in triplets {
+            if centers.iter().any(|center| qrlist.covers(&center.pos)) {
+                continue;
+            }
+            let module = centers.iter().map(|c| i64::from(c.core)).sum::<i64>() / 9;
+            let log = ((4 * module) >> QR_FINDER_SUBPREC).max(16).cast_unsigned();
+            let log = log.next_power_of_two().ilog2();
+            let window = (log.min(image_window.0), log.min(image_window.1));
+            if window == image_window {
+                continue;
+            }
+
+            // The code lies within the centers and the three points that
+            // complete a parallelogram with them, plus half a finder and the
+            // quiet zone.
+            let [a, b, c] = centers.each_ref().map(|center| center.pos);
+            let margin = 8 * module;
+            let span = |axis: usize, len: usize| {
+                let [a, b, c] = [a, b, c].map(|p| i64::from(p[axis]));
+                let ends = [a, b, c, a + b - c, a + c - b, b + c - a];
+                let pixel = |v: i64| (v >> QR_FINDER_SUBPREC).clamp(0, len as i64) as usize;
+                let low = pixel(ends.into_iter().min().unwrap_or(0) - margin);
+                let high = pixel(ends.into_iter().max().unwrap_or(0) + margin);
+                low..high
+            };
+            let (xs, ys) = (span(0, width), span(1, height));
+            let pixels = xs.len() * ys.len();
+            if pixels == 0 || pixels > pixels_left {
+                continue;
+            }
+            pixels_left -= pixels;
+
+            // Light wherever no triplet has been binarized.
+            if mask.is_empty() {
+                mask = vec![0; width * height];
+            }
+            binarize_region(gray, width, height, xs, ys, window, &mut mask);
+            let mut qrdata = qr_code_data::default();
+            let (w, h) = (width as i32, height as i32);
+            if self
+                .try_configuration(&mut qrdata, &mask, w, h, &mut centers, [0, 1, 2])
+                .is_ok()
+            {
+                for point in qrdata.bbox.as_mut_slice() {
+                    point[0] >>= QR_FINDER_SUBPREC;
+                    point[1] >>= QR_FINDER_SUBPREC;
+                }
+                qrlist.qrdata.push(qrdata);
+                reads += 1;
+            }
+        }
+        reads
     }
 
     /// Decode codes from the scan lines' finder lines, and if any finders are

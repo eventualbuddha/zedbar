@@ -866,20 +866,18 @@ impl ImageScanner {
     /// but could not be decoded (e.g. because the QR code was too small).
     ///
     pub(crate) fn scan_image(&mut self, img: &mut ImageData) -> (Vec<Symbol>, Vec<BBox>) {
-        let symbols = self.scan_image_internal(img);
+        let mut symbols = self.scan_image_internal(img);
 
         #[cfg(feature = "qrcode")]
         let finder_regions = std::mem::take(&mut self.last_qr_finder_regions);
         #[cfg(not(feature = "qrcode"))]
         let finder_regions: Vec<BBox> = Vec::new();
 
-        // Try inverted image if no symbols found and TEST_INVERTED is enabled
-        if symbols.is_empty() && self.scanner_config.test_inverted {
+        // Try inverted image if TEST_INVERTED is enabled and no symbols were
+        // found, other than with local masks
+        if symbols.iter().all(|s| s.local_mask_only) && self.scanner_config.test_inverted {
             let mut inv = img.copy(true);
-            let inverted_symbols = self.scan_image_internal(&mut inv);
-            if !inverted_symbols.is_empty() {
-                return (inverted_symbols, finder_regions);
-            }
+            symbols.extend(self.scan_image_internal(&mut inv));
         }
 
         (symbols, finder_regions)

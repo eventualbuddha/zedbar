@@ -12,7 +12,10 @@
 //! Original C code copyright (C) 2008-2009 Timothy B. Terriberry (tterribe@xiph.org)
 //! Licensed under LGPL 3.0 or later
 
-use std::cmp::{max, min};
+use std::{
+    cmp::{max, min},
+    ops::Range,
+};
 
 /// Binarizes a grayscale image using adaptive thresholding
 ///
@@ -35,8 +38,20 @@ pub fn binarize(img: &[u8], width: usize, height: usize, window_shift: u32) -> V
         return Vec::new();
     }
 
-    let mut mask = vec![0u8; width * height];
     let (logwindw, logwindh) = window_logs(width, height, window_shift);
+    binarize_with_window(img, width, height, logwindw, logwindh)
+}
+
+/// Binarizes a grayscale image against the mean of a window of
+/// `1 << logwindw` by `1 << logwindh` pixels around each pixel.
+pub(crate) fn binarize_with_window(
+    img: &[u8],
+    width: usize,
+    height: usize,
+    logwindw: u32,
+    logwindh: u32,
+) -> Vec<u8> {
+    let mut mask = vec![0u8; width * height];
 
     let windw = 1 << logwindw;
     let windh = 1 << logwindh;
@@ -100,6 +115,34 @@ pub fn binarize(img: &[u8], width: usize, height: usize, window_shift: u32) -> V
     }
 
     mask
+}
+
+/// Binarizes the pixels of `img` at `xs` and `ys` into the same pixels of
+/// `mask`, as `binarize_with_window` would with the window `(logwindw,
+/// logwindh)`.
+pub(crate) fn binarize_region(
+    img: &[u8],
+    width: usize,
+    height: usize,
+    xs: Range<usize>,
+    ys: Range<usize>,
+    (logwindw, logwindh): (u32, u32),
+    mask: &mut [u8],
+) {
+    // A pixel's threshold depends on no more than half a window around it.
+    let (padw, padh) = (1 << (logwindw - 1), 1 << (logwindh - 1));
+    let crop_xs = xs.start.saturating_sub(padw)..min(xs.end + padw, width);
+    let crop_ys = ys.start.saturating_sub(padh)..min(ys.end + padh, height);
+    let mut crop = Vec::with_capacity(crop_xs.len() * crop_ys.len());
+    for y in crop_ys.clone() {
+        crop.extend_from_slice(&img[y * width..][crop_xs.clone()]);
+    }
+    let crop_mask = binarize_with_window(&crop, crop_xs.len(), crop_ys.len(), logwindw, logwindh);
+    for y in ys {
+        let row = &crop_mask[(y - crop_ys.start) * crop_xs.len()..][..crop_xs.len()];
+        mask[y * width..][xs.clone()]
+            .copy_from_slice(&row[xs.start - crop_xs.start..xs.end - crop_xs.start]);
+    }
 }
 
 /// Returns the base-2 logarithms of the window's width and height: about 1/8
@@ -188,6 +231,42 @@ mod tests {
         let img = vec![0, 255, 255, 0]; // 2x2 checkerboard
         let mask = binarize(&img, 2, 2, 0);
         assert_eq!(mask.len(), 4);
+    }
+
+    #[test]
+    fn test_binarize_region_matches_whole_image() {
+        let (width, height) = (150, 90);
+        let img: Vec<u8> = (0..width * height)
+            .map(|i| (i * 7919 % 251 / 2 + i % width % 100) as u8)
+            .collect();
+        for window in [(4, 4), (5, 4), (6, 6)] {
+            let whole = binarize_with_window(&img, width, height, window.0, window.1);
+            for (xs, ys) in [
+                (0..150, 0..90),
+                (40..97, 30..61),
+                (0..20, 70..90),
+                (130..150, 0..9),
+            ] {
+                let mut mask = vec![0x55; width * height];
+                binarize_region(
+                    &img,
+                    width,
+                    height,
+                    xs.clone(),
+                    ys.clone(),
+                    window,
+                    &mut mask,
+                );
+                for (i, (&region, &whole)) in mask.iter().zip(&whole).enumerate() {
+                    let inside = xs.contains(&(i % width)) && ys.contains(&(i / width));
+                    assert_eq!(
+                        region,
+                        if inside { whole } else { 0x55 },
+                        "{window:?} at {i}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
