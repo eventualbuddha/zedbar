@@ -4582,12 +4582,12 @@ impl MaskEdges {
             return None;
         }
         let edges = &self.0;
-        let size = edges[5] - edges[0];
+        let size = i64::from(edges[5] - edges[0]);
         // Whether two runs together are `modules` wide, give or take half a
         // module. Pairs are used because blur widens one run and narrows the
         // next.
-        let pair_is = |i: usize, modules: i32| {
-            let doubled = 14 * (edges[i + 2] - edges[i]);
+        let pair_is = |i: usize, modules: i64| {
+            let doubled = 14 * i64::from(edges[i + 2] - edges[i]);
             (size * (2 * modules - 1)..size * (2 * modules + 1)).contains(&doubled)
         };
         if size < 7 << QR_FINDER_SUBPREC
@@ -4616,7 +4616,7 @@ fn for_each_difference(a: &[u8], b: &[u8], mut f: impl FnMut(usize)) {
         while differing != 0 {
             let byte = differing.trailing_zeros() / 8;
             f(n * 8 + byte as usize);
-            differing ^= 0xFF << (byte * 8);
+            differing &= !(0xFF << (byte * 8));
         }
     }
     let done = a_words.len() * 8;
@@ -4766,7 +4766,8 @@ impl QrReader {
     /// centers and all of its region crops may spend.
     #[cfg(test)]
     pub(crate) fn spent_and_limit(&self, ncenters: usize) -> (u64, u64) {
-        let limit = SearchBudget::for_image(ncenters).0 + RegionBudget::POOL;
+        let first_search = SearchBudget::for_image(ncenters).0;
+        let limit = first_search + first_search / 4 + RegionBudget::POOL;
         (self.total_spent, limit)
     }
 
@@ -5361,6 +5362,8 @@ impl QrReader {
         let mut qrlist = qr_code_data_list::default();
 
         let first = self.search_lines(lines.clone(), &mut qrlist, &mask, width, height, 1);
+        // Retries use only the first search's regions. Those found with the
+        // mask add few codes for the time they take.
         let mut regions = first.fail_regions;
 
         // Noise in a photo adds edges that hide most of a finder's lines, but
@@ -5377,12 +5380,7 @@ impl QrReader {
             }
             lines[0].sort_by_key(|l| (l.pos[1], l.pos[0]));
             // Clutter that used up one budget is unlikely to reward another.
-            let second = self.search_lines(lines, &mut qrlist, &mask, width, height, 4);
-            // The first search's regions hold the better candidates for a
-            // retry, since they come from fewer lines.
-            if regions.is_empty() {
-                regions = second.fail_regions;
-            }
+            self.search_lines(lines, &mut qrlist, &mask, width, height, 4);
         }
 
         if qrlist.qrdata.is_empty() {
@@ -5397,8 +5395,8 @@ impl QrReader {
     }
 
     /// Decode codes from one set of horizontal and vertical finder lines,
-    /// adding them to `qrlist`. The search may use the image's whole budget
-    /// divided by `budget_divisor`.
+    /// adding them to `qrlist`. The search may use the image's or region's
+    /// budget divided by `budget_divisor`.
     fn search_lines(
         &mut self,
         lines: [Vec<QrFinderLine>; 2],
@@ -5444,10 +5442,11 @@ impl QrReader {
             ));
         }
 
-        self.budget = match self.region_budget {
+        let available = match self.region_budget {
             Some(budget) => budget.region,
-            None => SearchBudget(SearchBudget::for_image(centers.len()).0 / budget_divisor),
+            None => SearchBudget::for_image(centers.len()),
         };
+        self.budget = SearchBudget(available.0 / budget_divisor);
         let granted = self.budget.0;
         if granted == 0 {
             return failed(Self::cluster_fail_regions(
@@ -6653,6 +6652,17 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn mask_edges_far_along_a_scan_line_do_not_overflow() {
+        let mut edges = MaskEdges::NONE;
+        let start = 100_000_000;
+        let lines = [0, 1, 2, 5, 6, 7]
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, at)| edges.cross(start + at, 0, 0, i % 2 == 1));
+        assert_eq!(lines.count(), 1);
     }
 
     #[test]

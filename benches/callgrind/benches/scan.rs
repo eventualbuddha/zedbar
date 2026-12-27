@@ -73,7 +73,7 @@ fn tiled_finders(side: usize) -> (Scanner, Image) {
 #[bench::qr_low_contrast(args = ("qr-code-low-contrast.png"), setup = qr_only)]
 #[bench::qr_140_codes(args = ("qr-code-140-grid02.jpg"), setup = qr_only)]
 #[bench::qr_version_40(args = ("test-qr-version40.png"), setup = qr_only)]
-#[bench::retry_tiny_modules(args = ("qr-code-tiny-modules.png"), setup = qr_retries)]
+#[bench::qr_tiny_modules(args = ("qr-code-tiny-modules.png"), setup = qr_only)]
 #[bench::retry_halftone(args = ("synthetic-halftone-qr.png"), setup = qr_retries)]
 #[bench::retry_all_symbologies(args = ("synthetic-halftone-qr.png"), setup = all_retries)]
 #[bench::qr_tiled_finders(args = (5), setup = tiled_finders)]

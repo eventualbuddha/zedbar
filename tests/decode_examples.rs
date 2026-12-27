@@ -1425,11 +1425,12 @@ fn test_large_versions_in_perspective() {
     }
 }
 
-/// A scan of a halftone print, and a render whose modules are under three
+/// Scans of a halftone print, and a render whose modules are under three
 /// pixels wide (eventualbuddha/zedbar#60).
 #[test]
 fn test_rough_module_edges_need_no_retry() {
     for (path, expected) in [
+        ("examples/qr-code-halftone-print.jpg", "22931-10-407766"),
         (
             "examples/qr-code-halftone-print-small.jpg",
             "22852-10-407707",
