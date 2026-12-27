@@ -66,6 +66,7 @@ impl ImageData {
         // Constant factors let the compiler replace the division by the area.
         match scale {
             2 => self.interpolate(2, &mut data),
+            3 => self.interpolate(3, &mut data),
             4 => self.interpolate(4, &mut data),
             6 => self.interpolate(6, &mut data),
             _ => self.interpolate(scale as usize, &mut data),

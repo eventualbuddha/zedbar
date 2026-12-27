@@ -299,10 +299,11 @@ impl Scanner {
     /// the current resolution.
     ///
     /// When [`DecoderConfig::retry_undecoded_regions`] is enabled, each
-    /// undecoded finder region is automatically cropped, upscaled, and
-    /// re-scanned. Only QR and SQ codes are taken from those re-scans — the
-    /// regions come from QR finder patterns, and a linear symbology gains
-    /// nothing from upscaling a fragment it already saw at full resolution.
+    /// undecoded finder region is automatically cropped and re-scanned at up
+    /// to four times its size, within a limit on the pixels re-scanned. Only
+    /// QR and SQ codes are taken from those re-scans — the regions come from
+    /// QR finder patterns, and a linear symbology gains nothing from upscaling
+    /// a fragment it already saw at full resolution.
     /// Recovered symbols have their coordinates mapped back to the original
     /// image frame.
     ///
@@ -415,12 +416,9 @@ impl Scanner {
         symbols: &mut Vec<Symbol>,
         finder_regions: Vec<FinderRegion>,
     ) -> Vec<FinderRegion> {
-        // Try multiple scale factors: the adaptive binarization window size
-        // is chosen in power-of-2 steps based on image size, and certain
-        // intermediate sizes land in a range where the window extends too
-        // far into the white quiet zone, causing halo artifacts that break
-        // data extraction. Trying 2x, 4x, and 6x covers the common cases.
-        const SCALES: &[u32] = &[2, 4, 6];
+        // A crop alone can be enough, since the QR reader then tries smaller
+        // binarization windows; enlarging it helps with small modules.
+        const SCALES: [u32; 4] = [1, 2, 3, 4];
 
         // Skip retry for regions that cover more than 10% of the image
         // area — on large images a big region is almost always a false
@@ -431,10 +429,9 @@ impl Scanner {
         let image_area = image.width() as u64 * image.height() as u64;
         let area_limit = image_area / 10;
 
-        // Each retried region costs up to one full rescan per scale, on an
-        // upscaled crop. A cluttered image can report dozens of candidates, so
-        // cap how many are actually retried; the rest are handed back
-        // unresolved for the caller to deal with as it sees fit.
+        // A cluttered image can report dozens of candidates, so cap how many
+        // are actually retried; the rest are handed back unresolved for the
+        // caller to deal with as it sees fit.
         //
         // Taking the first N is not arbitrary. Finder centers are sorted by
         // (bucketed) edge-point count before the triplet search, so the
@@ -444,25 +441,18 @@ impl Scanner {
         // used solely when no triplet survived at all.
         const MAX_RETRIED_REGIONS: usize = 16;
 
+        // A rescan costs time in proportion to its pixels, so limit those of
+        // each one and of all together. In a large image, a crop may be
+        // enlarged up to the size of the largest crop there.
+        const MIN_RESCAN_LIMIT: u64 = 4_000_000;
+        const MAX_TOTAL_PIXELS: u64 = 24_000_000;
+        let max_rescan_pixels = (4 * area_limit).max(MIN_RESCAN_LIMIT);
+
         let mut unresolved: Vec<FinderRegion> = Vec::new();
         let mut retried = 0usize;
+        let mut pixels_left = MAX_TOTAL_PIXELS;
         self.scanner.begin_qr_regions();
-        for region in &finder_regions {
-            if retried >= MAX_RETRIED_REGIONS {
-                unresolved.push(*region);
-                continue;
-            }
-            if apply_area_filter {
-                let region_area = region.width as u64 * region.height as u64;
-                if region_area > area_limit {
-                    unresolved.push(*region);
-                    continue;
-                }
-            }
-            if !self.scanner.next_qr_region() {
-                unresolved.push(*region);
-                continue;
-            }
+        for region in finder_regions {
             // Pad by 50% of the region size on each side for quiet zone
             let pad_x = region.width / 2;
             let pad_y = region.height / 2;
@@ -471,23 +461,37 @@ impl Scanner {
             let cw = (region.width + 2 * pad_x).min(image.width().saturating_sub(cx));
             let ch = (region.height + 2 * pad_y).min(image.height().saturating_sub(cy));
 
-            let Some(cropped) = image.crop(cx, cy, cw, ch) else {
-                unresolved.push(*region);
+            let region_area = region.width as u64 * region.height as u64;
+            let crop_area = cw as u64 * ch as u64;
+            if retried >= MAX_RETRIED_REGIONS
+                || (apply_area_filter && region_area > area_limit)
+                || crop_area > pixels_left.min(max_rescan_pixels)
+                || !self.scanner.next_qr_region()
+            {
+                unresolved.push(region);
+                continue;
+            }
+            let Some(mut crop) = image.crop(cx, cy, cw, ch) else {
+                unresolved.push(region);
                 continue;
             };
 
             retried += 1;
             let decoded = SCALES.iter().any(|&scale| {
-                cropped.upscale(scale).is_some_and(|mut upscaled| {
-                    self.rescan(
-                        &mut upscaled,
-                        Mapping::upscaled_crop(scale, cx, cy),
-                        symbols,
-                    )
-                })
+                let pixels = crop_area * u64::from(scale * scale);
+                if pixels > pixels_left.min(max_rescan_pixels) {
+                    return false;
+                }
+                pixels_left -= pixels;
+                let mapping = Mapping::upscaled_crop(scale, cx, cy);
+                if scale == 1 {
+                    return self.rescan(&mut crop, mapping, symbols);
+                }
+                crop.upscale(scale)
+                    .is_some_and(|mut enlarged| self.rescan(&mut enlarged, mapping, symbols))
             });
             if !decoded {
-                unresolved.push(*region);
+                unresolved.push(region);
             }
         }
         self.scanner.end_qr_regions();
@@ -597,5 +601,117 @@ mod tests {
         let (spent, limit) = scanner.scanner.qr.spent_and_limit(SIDE * SIDE);
         assert!(spent > 0);
         assert!(spent <= limit, "spent {spent}, over the limit of {limit}");
+    }
+
+    #[cfg(feature = "qrcode")]
+    #[test]
+    fn region_retries_decode_small_inverted_qr() {
+        let code = qrcode::QrCode::new(b"hello world 123").unwrap();
+        let qr = code
+            .render::<image::Luma<u8>>()
+            .module_dimensions(4, 4)
+            .quiet_zone(true)
+            .build();
+        let small = image::imageops::resize(&qr, 48, 48, image::imageops::FilterType::Triangle);
+        let (w, h) = (800u32, 800u32);
+        let mut raw = vec![20u8; (w * h) as usize];
+        for y in 0..48 {
+            for x in 0..48 {
+                raw[(350 + y as usize) * w as usize + (350 + x as usize)] =
+                    255 - small.get_pixel(x, y)[0];
+            }
+        }
+
+        let plain_cfg = DecoderConfig::new()
+            .enable(crate::config::QrCode)
+            .test_inverted(true);
+        let mut plain = Scanner::with_config(plain_cfg);
+        let plain_res = plain.scan(&mut Image::from_gray(&raw, w, h).unwrap());
+        assert!(plain_res.symbols().is_empty());
+        assert!(!plain_res.finder_regions().is_empty());
+
+        let retry_cfg = DecoderConfig::new()
+            .enable(crate::config::QrCode)
+            .test_inverted(true)
+            .retry_undecoded_regions(true);
+        let mut retry = Scanner::with_config(retry_cfg);
+        let retry_res = retry.scan(&mut Image::from_gray(&raw, w, h).unwrap());
+        assert_eq!(retry_res.symbols().len(), 1);
+        assert_eq!(retry_res.symbols()[0].data, b"hello world 123");
+    }
+
+    #[cfg(feature = "qrcode")]
+    fn retry_scanner() -> Scanner {
+        Scanner::with_config(
+            DecoderConfig::new()
+                .enable(crate::config::QrCode)
+                .retry_undecoded_regions(true),
+        )
+    }
+
+    #[cfg(feature = "qrcode")]
+    #[test]
+    fn region_too_large_to_retry_leaves_room_for_others() {
+        const SIDE: u32 = 8000;
+        let code = qrcode::QrCode::new(b"small code")
+            .unwrap()
+            .render::<image::Luma<u8>>()
+            .module_dimensions(3, 3)
+            .build();
+        let mut page = image::GrayImage::from_pixel(SIDE, SIDE, image::Luma([255]));
+        image::imageops::replace(&mut page, &code, 100, 100);
+        let image = Image::from_gray(page.as_raw(), SIDE, SIDE).unwrap();
+
+        // The padded crop of each large region is over the limit for all.
+        let large = FinderRegion {
+            x: 2500,
+            y: 2500,
+            width: 2500,
+            height: 2500,
+        };
+        let mut regions = vec![large; 16];
+        regions.push(FinderRegion {
+            x: 100,
+            y: 100,
+            width: code.width(),
+            height: code.height(),
+        });
+
+        let mut symbols = Vec::new();
+        let unresolved = retry_scanner().retry_regions(&image, &mut symbols, regions);
+        assert_eq!(symbols.len(), 1);
+        assert_eq!(unresolved.len(), 16);
+    }
+
+    #[cfg(feature = "qrcode")]
+    #[test]
+    fn region_retries_read_a_code_across_a_shadow_edge() {
+        let code = qrcode::QrCode::new(b"https://example.com/shadow")
+            .unwrap()
+            .render::<image::Luma<u8>>()
+            .module_dimensions(5, 5)
+            .build();
+        let side = code.width();
+        let mut page = image::GrayImage::from_pixel(side * 4, side * 4, image::Luma([255]));
+        image::imageops::replace(&mut page, &code, side as i64, side as i64);
+        // A slanted shadow over part of the code leaves a tenth of the light.
+        for (x, y, pixel) in page.enumerate_pixels_mut() {
+            let shadow = (((x + y / 3) as f32 - 1.6 * side as f32) / 10.0).clamp(0.0, 1.0);
+            let reflected = 60.0 + pixel[0] as f32 * 0.69;
+            pixel[0] = (reflected * (1.0 - 0.9 * shadow)) as u8;
+        }
+        let image = Image::from_gray(page.as_raw(), side * 4, side * 4).unwrap();
+        let region = FinderRegion {
+            x: side,
+            y: side,
+            width: side,
+            height: side,
+        };
+
+        let mut symbols = Vec::new();
+        let unresolved = retry_scanner().retry_regions(&image, &mut symbols, vec![region]);
+        assert_eq!(symbols.len(), 1);
+        assert_eq!(symbols[0].data, b"https://example.com/shadow");
+        assert!(unresolved.is_empty());
     }
 }

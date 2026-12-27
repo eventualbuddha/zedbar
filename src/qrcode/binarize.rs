@@ -24,29 +24,19 @@ use std::cmp::{max, min};
 /// * `img` - The input grayscale image data (row-major order)
 /// * `width` - Width of the image in pixels
 /// * `height` - Height of the image in pixels
+/// * `window_shift` - How many times to halve the window, down to its minimum
 ///
 /// # Returns
 /// A binary mask where 0xFF represents foreground (black) and 0x00 represents background (white).
 /// Returns an empty vector if width or height is <= 0.
-pub fn binarize(img: &[u8], width: usize, height: usize) -> Vec<u8> {
+pub fn binarize(img: &[u8], width: usize, height: usize, window_shift: u32) -> Vec<u8> {
     // Handle empty images
     if width == 0 || height == 0 {
         return Vec::new();
     }
 
     let mut mask = vec![0u8; width * height];
-
-    // Determine window size (power of 2, between 16 and 256)
-    // The window should be roughly 1/8 of the image dimension
-    let mut logwindw = 4;
-    while logwindw < 8 && (1 << logwindw) < ((width + 7) >> 3) {
-        logwindw += 1;
-    }
-
-    let mut logwindh = 4;
-    while logwindh < 8 && (1 << logwindh) < ((height + 7) >> 3) {
-        logwindh += 1;
-    }
+    let (logwindw, logwindh) = window_logs(width, height, window_shift);
 
     let windw = 1 << logwindw;
     let windh = 1 << logwindh;
@@ -112,6 +102,20 @@ pub fn binarize(img: &[u8], width: usize, height: usize) -> Vec<u8> {
     mask
 }
 
+/// Returns the base-2 logarithms of the window's width and height: about 1/8
+/// of the image's, halved `window_shift` times, and between 16 and 256 pixels.
+pub(crate) fn window_logs(width: usize, height: usize, window_shift: u32) -> (u32, u32) {
+    let log = |side: usize| {
+        side.div_ceil(8)
+            .next_power_of_two()
+            .ilog2()
+            .clamp(4, 8)
+            .saturating_sub(window_shift)
+            .max(4)
+    };
+    (log(width), log(height))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,7 +123,7 @@ mod tests {
     #[test]
     fn test_binarize_empty() {
         let img = vec![0u8; 0];
-        let mask = binarize(&img, 0, 0);
+        let mask = binarize(&img, 0, 0, 0);
         assert_eq!(mask.len(), 0);
     }
 
@@ -127,7 +131,7 @@ mod tests {
     fn test_binarize_uniform() {
         // Uniform gray image - all pixels should be background (0x00)
         let img = vec![128u8; 100 * 100];
-        let mask = binarize(&img, 100, 100);
+        let mask = binarize(&img, 100, 100, 0);
         assert_eq!(mask.len(), 100 * 100);
 
         // All pixels should be the same (either all foreground or all background)
@@ -149,7 +153,7 @@ mod tests {
             }
         }
 
-        let mask = binarize(&img, width, height);
+        let mask = binarize(&img, width, height, 0);
         assert_eq!(mask.len(), width * height);
 
         // The black square should be detected as foreground (0xFF)
@@ -170,7 +174,7 @@ mod tests {
             }
         }
 
-        let mask = binarize(&img, width, height);
+        let mask = binarize(&img, width, height, 0);
         assert_eq!(mask.len(), width * height);
 
         // Left side (dark) should be foreground, right side (light) should be background
@@ -182,7 +186,20 @@ mod tests {
     fn test_binarize_small_image() {
         // Test with very small image
         let img = vec![0, 255, 255, 0]; // 2x2 checkerboard
-        let mask = binarize(&img, 2, 2);
+        let mask = binarize(&img, 2, 2, 0);
         assert_eq!(mask.len(), 4);
+    }
+
+    #[test]
+    fn test_window_logs() {
+        assert_eq!(window_logs(128, 128, 0), (4, 4));
+        assert_eq!(window_logs(128, 128, 1), (4, 4));
+        assert_eq!(window_logs(256, 256, 0), (5, 5));
+        assert_eq!(window_logs(256, 256, 1), (4, 4));
+        assert_eq!(window_logs(256, 256, 2), (4, 4));
+        assert_eq!(window_logs(1024, 512, 0), (7, 6));
+        assert_eq!(window_logs(1024, 512, 2), (5, 4));
+        assert_eq!(window_logs(4096, 4096, 0), (8, 8));
+        assert_eq!(window_logs(4096, 4096, 2), (6, 6));
     }
 }
