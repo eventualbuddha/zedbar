@@ -67,6 +67,7 @@ pub struct Symbol {
     pub(crate) modifiers: u32,
     pub(crate) data: Vec<u8>,
     pub(crate) raw_data: Option<Vec<u8>>,
+    pub(crate) text_invalid: bool,
     pub(crate) pts: Vec<Point>,
     pub(crate) orientation: Orientation,
     pub(crate) components: Vec<Symbol>,
@@ -142,6 +143,9 @@ impl Symbol {
 
     /// Get the decoded data as a string, if decodable.
     pub fn data_string(&self) -> Option<&str> {
+        if self.text_invalid {
+            return None;
+        }
         from_utf8(&self.data).ok()
     }
 
