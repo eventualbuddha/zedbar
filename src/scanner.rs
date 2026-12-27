@@ -178,6 +178,9 @@ impl std::ops::Deref for ScanResult {
 pub struct Scanner {
     scanner: ImageScanner,
     retries: Vec<Retry>,
+    /// The pixels of each image re-scanned so far, for tests to check limits by.
+    #[cfg(test)]
+    rescanned: Vec<u64>,
 }
 
 /// A way of deriving an image to re-scan when the full-resolution pass
@@ -288,6 +291,8 @@ impl Scanner {
         Self {
             scanner: ImageScanner::with_config(config),
             retries,
+            #[cfg(test)]
+            rescanned: Vec::new(),
         }
     }
 
@@ -372,6 +377,9 @@ impl Scanner {
     /// the clearest case: any even-length substring of one is itself a valid
     /// symbol.
     fn rescan(&mut self, derived: &mut Image, mapping: Mapping, symbols: &mut Vec<Symbol>) -> bool {
+        #[cfg(test)]
+        self.rescanned
+            .push(u64::from(derived.width()) * u64::from(derived.height()));
         let (mut found, _) = self.scanner.scan_image_2d(derived.as_mut_image());
         if found.is_empty() {
             return false;
@@ -647,6 +655,41 @@ mod tests {
                 .enable(crate::config::QrCode)
                 .retry_undecoded_regions(true),
         )
+    }
+
+    #[cfg(feature = "qrcode")]
+    #[test]
+    fn region_rescans_stay_within_the_pixel_limits() {
+        // A re-scan may have 4.8 MP in an image of this size.
+        let (width, height) = (4000, 3000);
+        let blank = vec![255; (width * height) as usize];
+        let image = Image::from_gray(&blank, width, height).unwrap();
+        // The crop of a region is twice as wide and high.
+        let region = |width, height| FinderRegion {
+            x: 1000,
+            y: 1000,
+            width,
+            height,
+        };
+        let regions = vec![
+            region(500, 500),
+            region(600, 500),
+            region(600, 500),
+            region(600, 500),
+            region(600, 500),
+            region(100, 100),
+        ];
+
+        let mut scanner = retry_scanner();
+        let unresolved = scanner.retry_regions(&image, &mut Vec::new(), regions);
+        assert_eq!(unresolved.len(), 6);
+        // 3x is over the limit for one re-scan.
+        let mut expected = vec![1_000_000, 4_000_000];
+        // The largest crop allowed just fits at 2x.
+        expected.extend([1_200_000, 4_800_000].repeat(3));
+        // With 1 MP left, the fifth region doesn't fit, nor the last at 4x.
+        expected.extend([40_000, 160_000, 360_000]);
+        assert_eq!(scanner.rescanned, expected);
     }
 
     #[cfg(feature = "qrcode")]
