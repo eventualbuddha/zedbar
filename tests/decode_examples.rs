@@ -1424,3 +1424,52 @@ fn test_large_versions_in_perspective() {
         assert_eq!(text, Some("perspective"), "{version:?}");
     }
 }
+
+/// A scan of a halftone print, and a render whose modules are under three
+/// pixels wide (eventualbuddha/zedbar#60).
+#[test]
+fn test_rough_module_edges_need_no_retry() {
+    for (path, expected) in [
+        (
+            "examples/qr-code-halftone-print-small.jpg",
+            "22852-10-407707",
+        ),
+        (
+            "examples/qr-code-tiny-modules.png",
+            "10103GGNTBPUXTTKQGCTYD9QT4M0D",
+        ),
+    ] {
+        let (_, text) = decode_image(path).unwrap_or_else(|| panic!("{path}: no code"));
+        assert_eq!(text, expected, "{path}");
+    }
+}
+
+/// Noise puts edges inside the bars of the finder patterns.
+#[test]
+fn test_noisy_rotated_code() {
+    const MODULE: f32 = 12.0;
+    let code = qrcode::QrCode::new("noisy").unwrap();
+    let modules = code.width() as f32;
+    let size = (modules * MODULE * 1.7) as u32;
+    for degrees in [0f32, 20.0, 40.0] {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let mut random = 1u32;
+        let page = image::GrayImage::from_fn(size, size, |x, y| {
+            let [x, y] = [x, y].map(|c| c as f32 - size as f32 / 2.0);
+            let [u, v] = [x * cos + y * sin, y * cos - x * sin].map(|c| c / MODULE + modules / 2.0);
+            let inside = (0.0..modules).contains(&u) && (0.0..modules).contains(&v);
+            let dark = inside && code[(u as usize, v as usize)] == qrcode::Color::Dark;
+            random ^= random << 13;
+            random ^= random >> 17;
+            random ^= random << 5;
+            image::Luma([if dark { 30 } else { 160 } + (random % 41) as u8])
+        });
+
+        let mut image = Image::from_gray(page.as_raw(), size, size).unwrap();
+        let symbols = Scanner::with_config(DecoderConfig::new().enable(zedbar::config::QrCode))
+            .scan(&mut image);
+        assert_eq!(symbols.len(), 1, "{degrees} degrees");
+        let text = symbols.iter().next().unwrap().data_string();
+        assert_eq!(text, Some("noisy"), "{degrees} degrees");
+    }
+}

@@ -7,6 +7,7 @@
 //! Licensed under LGPL 3.0 or later
 
 use std::{
+    cell::LazyCell,
     collections::{HashSet, VecDeque},
     mem::swap,
 };
@@ -4550,6 +4551,110 @@ impl Default for QrReader {
     }
 }
 
+/// What came of searching one set of finder lines.
+struct LineSearch {
+    /// Regions that may hold a code that was not decoded.
+    fail_regions: Vec<BBox>,
+    /// Whether some lines look like finders that are not part of any code read.
+    finders_left: bool,
+}
+
+/// The edges most recently crossed along one scan line of a mask.
+#[derive(Clone, Copy)]
+struct MaskEdges([i32; 6]);
+
+impl MaskEdges {
+    /// Edges too far away to look like part of a finder.
+    const NONE: Self = Self([-(1 << 24); 6]);
+
+    /// Adds an edge at pixel `at` of a scan along `axis`, on line `fixed`.
+    /// Returns a finder line if a finder's five runs just ended there.
+    fn cross(
+        &mut self,
+        at: usize,
+        fixed: usize,
+        axis: usize,
+        ends_dark: bool,
+    ) -> Option<QrFinderLine> {
+        self.0.rotate_left(1);
+        self.0[5] = (at as i32) << QR_FINDER_SUBPREC;
+        if !ends_dark {
+            return None;
+        }
+        let edges = &self.0;
+        let size = edges[5] - edges[0];
+        // Whether two runs together are `modules` wide, give or take half a
+        // module. Pairs are used because blur widens one run and narrows the
+        // next.
+        let pair_is = |i: usize, modules: i32| {
+            let doubled = 14 * (edges[i + 2] - edges[i]);
+            (size * (2 * modules - 1)..size * (2 * modules + 1)).contains(&doubled)
+        };
+        if size < 7 << QR_FINDER_SUBPREC
+            || !(pair_is(0, 2) && pair_is(1, 4) && pair_is(2, 4) && pair_is(3, 2))
+        {
+            return None;
+        }
+        let mut pos = [((fixed as i32) << QR_FINDER_SUBPREC) + (1 << (QR_FINDER_SUBPREC - 1)); 2];
+        pos[axis] = edges[2];
+        Some(QrFinderLine {
+            pos,
+            len: edges[3] - edges[2],
+            boffs: edges[2] - (edges[0] + edges[1]) / 2,
+            eoffs: (edges[4] + edges[5]) / 2 - edges[3],
+        })
+    }
+}
+
+/// Calls `f` with each index at which masks `a` and `b` differ.
+fn for_each_difference(a: &[u8], b: &[u8], mut f: impl FnMut(usize)) {
+    let (a_words, a_rest) = a.as_chunks::<8>();
+    let (b_words, b_rest) = b.as_chunks::<8>();
+    for (n, (&a, &b)) in a_words.iter().zip(b_words).enumerate() {
+        // Mask bytes are 0 or 0xFF, so each byte that differs is all ones.
+        let mut differing = u64::from_le_bytes(a) ^ u64::from_le_bytes(b);
+        while differing != 0 {
+            let byte = differing.trailing_zeros() / 8;
+            f(n * 8 + byte as usize);
+            differing ^= 0xFF << (byte * 8);
+        }
+    }
+    let done = a_words.len() * 8;
+    for (i, (a, b)) in a_rest.iter().zip(b_rest).enumerate() {
+        if a != b {
+            f(done + i);
+        }
+    }
+}
+
+/// Finds horizontal and vertical lines through finders in a binarized image.
+fn finder_lines_in_mask(mask: &[u8], width: usize, height: usize) -> [Vec<QrFinderLine>; 2] {
+    let (mut hlines, mut vlines) = (Vec::new(), Vec::new());
+    let blank = vec![0; width];
+    let mut above = &blank[..];
+    let mut columns = vec![MaskEdges::NONE; width];
+    for (y, row) in mask.chunks_exact(width).take(height).enumerate() {
+        let mut edges = MaskEdges::NONE;
+        if row[0] != 0 {
+            edges.cross(0, y, 0, false);
+        }
+        for_each_difference(&row[..width - 1], &row[1..], |x| {
+            hlines.extend(edges.cross(x + 1, y, 0, row[x] != 0));
+        });
+        if row[width - 1] != 0 {
+            hlines.extend(edges.cross(width, y, 0, true));
+        }
+        for_each_difference(above, row, |x| {
+            vlines.extend(columns[x].cross(y, x, 1, above[x] != 0));
+        });
+        above = row;
+    }
+    for_each_difference(above, &blank, |x| {
+        vlines.extend(columns[x].cross(height, x, 1, true));
+    });
+    [hlines, vlines]
+}
+
 /// The number of centers above which `likely_triplets` go first.
 const MANY_CENTERS: usize = 16;
 
@@ -4735,10 +4840,7 @@ impl QrReader {
     /// Only used when clustering produces no usable clusters. On noisy
     /// images (e.g. redacted documents), this is a very loose bbox; the
     /// cluster-based `finder_line_regions` path gives much tighter boxes.
-    fn raw_finder_line_bbox(&self) -> Option<BBox> {
-        let hlines = &self.finder_lines[0].lines;
-        let vlines = &self.finder_lines[1].lines;
-
+    fn raw_finder_line_bbox([hlines, vlines]: &[Vec<QrFinderLine>; 2]) -> Option<BBox> {
         if hlines.is_empty() && vlines.is_empty() {
             return None;
         }
@@ -5253,16 +5355,74 @@ impl QrReader {
     /// bounding box suitable for cropping and upscaling before retry.
     /// Regions from different QR codes are kept separate.
     pub(crate) fn decode(&mut self, img: &mut ImageData) -> (Vec<Symbol>, Vec<BBox>) {
-        if self.finder_lines[0].lines.len() < 9 || self.finder_lines[1].lines.len() < 9 {
-            // Not enough lines to cluster meaningfully; fall back to the raw bbox.
-            let fallback = self.raw_finder_line_bbox().into_iter().collect();
-            return (vec![], fallback);
+        let (width, height) = (img.width as usize, img.height as usize);
+        let mut lines = std::mem::take(&mut self.finder_lines).map(|l| l.lines);
+        let mask = LazyCell::new(|| binarize(&img.data, width, height));
+        let mut qrlist = qr_code_data_list::default();
+
+        let first = self.search_lines(lines.clone(), &mut qrlist, &mask, width, height, 1);
+        let mut regions = first.fail_regions;
+
+        // Noise in a photo adds edges that hide most of a finder's lines, but
+        // leaves its mask intact.
+        if first.finders_left {
+            let found = finder_lines_in_mask(&mask, width, height);
+            for (axis, (lines, found)) in lines.iter_mut().zip(found).enumerate() {
+                lines.extend(found);
+                lines.retain(|line| {
+                    let mut middle = line.pos;
+                    middle[axis] += line.len / 2;
+                    !qrlist.covers(&middle)
+                });
+            }
+            lines[0].sort_by_key(|l| (l.pos[1], l.pos[0]));
+            // Clutter that used up one budget is unlikely to reward another.
+            let second = self.search_lines(lines, &mut qrlist, &mask, width, height, 4);
+            // The first search's regions hold the better candidates for a
+            // retry, since they come from fewer lines.
+            if regions.is_empty() {
+                regions = second.fail_regions;
+            }
         }
 
-        // Snapshot the raw bbox before clustering consumes the lines.
-        let raw_bbox = self.raw_finder_line_bbox();
+        if qrlist.qrdata.is_empty() {
+            debug_assert!(regions.len() <= MAX_FAIL_REGIONS);
+            return (Vec::new(), regions);
+        }
+        let symbols = qrlist.extract_text();
+        if !symbols.is_empty() {
+            regions.clear();
+        }
+        (symbols, regions)
+    }
 
-        let (hclustered, vclustered) = self.cluster_finder_lines();
+    /// Decode codes from one set of horizontal and vertical finder lines,
+    /// adding them to `qrlist`. The search may use the image's whole budget
+    /// divided by `budget_divisor`.
+    fn search_lines(
+        &mut self,
+        lines: [Vec<QrFinderLine>; 2],
+        qrlist: &mut qr_code_data_list,
+        mask: &LazyCell<Vec<u8>, impl FnOnce() -> Vec<u8>>,
+        width: usize,
+        height: usize,
+        budget_divisor: u64,
+    ) -> LineSearch {
+        let raw_bbox = Self::raw_finder_line_bbox(&lines);
+        let too_few_lines = lines.iter().any(|l| l.len() < 9);
+        // Linear barcodes have such lines too, but only along one axis. A crop
+        // was picked for its finder lines, so there one axis is enough.
+        let may_be_finders = lines.iter().all(|l| !l.is_empty())
+            || (self.region_budget.is_some() && raw_bbox.is_some());
+        let failed = |fail_regions| LineSearch {
+            fail_regions,
+            finders_left: may_be_finders,
+        };
+        if too_few_lines {
+            return failed(raw_bbox.into_iter().collect());
+        }
+
+        let (hclustered, vclustered) = Self::cluster_finder_lines(lines);
         let total_clusters = hclustered.cluster_count() + vclustered.cluster_count();
 
         let mut centers = if hclustered.cluster_count() >= 2 && vclustered.cluster_count() >= 2 {
@@ -5277,37 +5437,37 @@ impl QrReader {
         // only a necessary condition: a center can consume multiple clusters.
         let can_recover = centers.len() == 2 && total_clusters >= 5;
         if centers.len() < 3 && !can_recover {
-            return (
-                vec![],
-                Self::cluster_fail_regions(&hclustered, &vclustered, raw_bbox),
-            );
+            return failed(Self::cluster_fail_regions(
+                &hclustered,
+                &vclustered,
+                raw_bbox,
+            ));
         }
 
         self.budget = match self.region_budget {
             Some(budget) => budget.region,
-            None => SearchBudget::for_image(centers.len()),
+            None => SearchBudget(SearchBudget::for_image(centers.len()).0 / budget_divisor),
         };
         let granted = self.budget.0;
         if granted == 0 {
-            return (
-                vec![],
-                Self::cluster_fail_regions(&hclustered, &vclustered, raw_bbox),
-            );
+            return failed(Self::cluster_fail_regions(
+                &hclustered,
+                &vclustered,
+                raw_bbox,
+            ));
         }
 
-        let bin = binarize(&img.data, img.width as usize, img.height as usize);
-
-        let mut qrlist = qr_code_data_list::default();
+        let found_before = qrlist.qrdata.len();
         let mut triplet_fail_regions: Vec<BBox> = Vec::new();
 
         if centers.len() >= 3 {
             self.match_centers(
-                &mut qrlist,
+                qrlist,
                 &mut centers,
                 0,
-                &bin,
-                img.width as i32,
-                img.height as i32,
+                mask,
+                width as i32,
+                height as i32,
                 &mut triplet_fail_regions,
             );
         }
@@ -5319,27 +5479,20 @@ impl QrReader {
         // containing a recovered center: at most C(12,3) - C(8,3) = 164,
         // independent of image size or the number of noisy clusters.
         //
-        // This is skipped when any code in the image decoded, or when there
+        // This is skipped when any of these lines led to a code, or when there
         // are more than eight centers, so a damaged code sharing an image
         // with a clean one, or sitting among many others, is not recovered.
-        if qrlist.qrdata.is_empty() && centers.len() <= 8 {
+        if qrlist.qrdata.len() == found_before && centers.len() <= 8 {
             let original_count = centers.len();
-            recover_partial_finders(
-                &mut centers,
-                &hclustered,
-                &vclustered,
-                &bin,
-                img.width as usize,
-                img.height as usize,
-            );
+            recover_partial_finders(&mut centers, &hclustered, &vclustered, mask, width, height);
             if centers.len() > original_count {
                 self.match_centers(
-                    &mut qrlist,
+                    qrlist,
                     &mut centers,
                     original_count,
-                    &bin,
-                    img.width as i32,
-                    img.height as i32,
+                    mask,
+                    width as i32,
+                    height as i32,
                     &mut triplet_fail_regions,
                 );
             }
@@ -5354,48 +5507,31 @@ impl QrReader {
             self.total_spent += spent;
         }
 
-        let symbols = if !qrlist.qrdata.is_empty() {
-            qrlist.extract_text()
-        } else {
-            vec![]
-        };
-
-        qrlist.qrdata.clear();
-
-        if symbols.is_empty() {
-            // Prefer the tight bboxes from triplets that geometrically look
-            // like a QR but couldn't be decoded — those pin the failure to
-            // the actual QR location. Fall back to the looser cluster
-            // regions only when no such triplet survived (e.g. when the
-            // detected centers didn't even pass the right-isosceles filter).
-            let regions = if !triplet_fail_regions.is_empty() {
-                triplet_fail_regions
-            } else {
-                Self::cluster_fail_regions(&hclustered, &vclustered, raw_bbox)
-            };
-            debug_assert!(regions.len() <= MAX_FAIL_REGIONS);
-            (vec![], regions)
-        } else {
-            (symbols, Vec::new())
+        // Prefer the tight bboxes from triplets that geometrically look like a
+        // QR but couldn't be decoded, since those pin the failure to the actual
+        // QR location. Fall back to the looser cluster regions only when no
+        // such triplet survived (e.g. when the detected centers didn't even
+        // pass the right-isosceles filter).
+        if triplet_fail_regions.is_empty() {
+            triplet_fail_regions = Self::cluster_fail_regions(&hclustered, &vclustered, raw_bbox);
+        }
+        LineSearch {
+            fail_regions: triplet_fail_regions,
+            finders_left: qrlist.qrdata.is_empty()
+                || centers.iter().any(|center| !qrlist.covers(&center.pos)),
         }
     }
 
     /// Cluster the horizontal and vertical finder lines.
     ///
-    /// Consumes `self.finder_lines` and returns both clustered sets.
-    fn cluster_finder_lines(&mut self) -> (ClusteredLines, ClusteredLines) {
-        let hlines = std::mem::take(&mut self.finder_lines[0].lines);
+    /// Horizontal lines must be sorted by y.
+    fn cluster_finder_lines(
+        [hlines, mut vlines]: [Vec<QrFinderLine>; 2],
+    ) -> (ClusteredLines, ClusteredLines) {
         let hclustered = qr_finder_cluster_lines(hlines, 0);
 
         // Vertical lines need to be sorted by X (ties broken by Y) before clustering.
-        let mut vlines = std::mem::take(&mut self.finder_lines[1].lines);
-        if vlines.len() > 1 {
-            vlines.sort_by(|a, b| {
-                a.pos[0]
-                    .cmp(&b.pos[0])
-                    .then_with(|| a.pos[1].cmp(&b.pos[1]))
-            });
-        }
+        vlines.sort_by_key(|l| l.pos);
         let vclustered = qr_finder_cluster_lines(vlines, 1);
         (hclustered, vclustered)
     }
@@ -5952,6 +6088,12 @@ pub(crate) struct qr_code_data_list {
 }
 
 impl qr_code_data_list {
+    /// Whether any code covers `pos`, a finder position.
+    fn covers(&self, pos: &qr_point) -> bool {
+        let pixel = pos.map(|p| p >> QR_FINDER_SUBPREC);
+        self.qrdata.iter().any(|q| bbox_contains(&q.bbox, &pixel))
+    }
+
     pub(crate) fn extract_text(&self) -> Vec<Symbol> {
         let mut symbols = vec![];
 
@@ -6478,6 +6620,40 @@ fn push_alnum_segment(sa_text: &mut Vec<u8>, data: &[u8], fnc1: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mask_lines_cross_the_middle_of_a_finder() {
+        const MODULE: usize = 3;
+        let (width, height) = (31, 33);
+        // The second finder touches the right and bottom edges.
+        for (x0, y0) in [(5, 8), (10, 12)] {
+            let mut mask = vec![0u8; width * height];
+            for y in 0..7 * MODULE {
+                for x in 0..7 * MODULE {
+                    let ring = [x, y].map(|c| (c / MODULE).abs_diff(3)).into_iter().max();
+                    if ring != Some(2) {
+                        mask[(y0 + y) * width + x0 + x] = 0xFF;
+                    }
+                }
+            }
+
+            let found = finder_lines_in_mask(&mask, width, height);
+            for (axis, lines) in found.iter().enumerate() {
+                let start = [x0, y0];
+                let core = start[1 - axis] + 2 * MODULE..start[1 - axis] + 5 * MODULE;
+                assert!(
+                    lines
+                        .iter()
+                        .map(|l| l.pos[1 - axis] >> 2)
+                        .eq(core.map(|c| c as i32))
+                );
+                for line in lines {
+                    assert_eq!(line.pos[axis], (start[axis] + 2 * MODULE) as i32 * 4);
+                    assert_eq!((line.len, line.boffs, line.eoffs), (36, 18, 18));
+                }
+            }
+        }
+    }
 
     #[test]
     fn conflicting_versions_resolve_to_the_one_nearer_its_estimate() {

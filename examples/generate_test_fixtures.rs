@@ -22,6 +22,10 @@ const SMALL_STANDALONE: &str = "examples/synthetic-small-qr.png";
 /// to be `qr-in-large-page.jpg` and `qr-failing-2.jpg`.
 const SMALL_IN_LARGE_PAGE: &str = "examples/synthetic-small-qr-page.png";
 
+/// QR whose dark modules have a fifth of their pixels missing, like a scanned
+/// halftone print: exercises the smoothing retry.
+const HALFTONE: &str = "examples/synthetic-halftone-qr.png";
+
 fn render_qr(module_size: u32) -> GrayImage {
     let code = QrCode::new(QR_PAYLOAD.as_bytes()).expect("QR encoding failed");
     code.render::<Luma<u8>>()
@@ -97,8 +101,20 @@ fn main() {
     let qx = page.width() - qr.width() - 50;
     let qy = 180;
     paste(&mut page, &qr, qx, qy);
-    let blurred = box_blur(&page);
+    let blurred = box_blur(&box_blur(&page));
     save_png(&blurred, SMALL_IN_LARGE_PAGE);
+
+    let mut halftone = render_qr(5);
+    let mut random = 1u32;
+    for pixel in halftone.pixels_mut() {
+        random ^= random << 13;
+        random ^= random >> 17;
+        random ^= random << 5;
+        if random.is_multiple_of(5) {
+            *pixel = Luma([255]);
+        }
+    }
+    save_png(&halftone, HALFTONE);
 
     println!("payload: {QR_PAYLOAD}");
 }
