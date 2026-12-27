@@ -1120,6 +1120,20 @@ fn test_qr_140_grids() {
     }
 }
 
+/// A sparse scan reads only some of the codes at first.
+#[test]
+fn test_second_qr_search_repeats_no_code() {
+    let img = image::open("examples/qr-code-140-grid02.jpg").unwrap();
+    let mut image = Image::from_dynamic(&img).unwrap();
+    let config = DecoderConfig::new()
+        .enable(zedbar::config::QrCode)
+        .scan_density(3, 3);
+    let mut scanner = Scanner::with_config(config);
+    let result = scanner.scan(&mut image);
+    let texts: std::collections::HashSet<_> = result.iter().map(|s| s.data().to_vec()).collect();
+    assert_eq!((result.len(), texts.len()), (140, 140));
+}
+
 #[test]
 fn test_nine_barcodes() {
     // Image contains 9 different barcode types. Verify all are decoded correctly.

@@ -5449,11 +5449,11 @@ impl QrReader {
         self.budget = SearchBudget(available.0 / budget_divisor);
         let granted = self.budget.0;
         if granted == 0 {
-            return failed(Self::cluster_fail_regions(
-                &hclustered,
-                &vclustered,
-                raw_bbox,
-            ));
+            // Another search would have no budget either.
+            return LineSearch {
+                fail_regions: Self::cluster_fail_regions(&hclustered, &vclustered, raw_bbox),
+                finders_left: false,
+            };
         }
 
         let found_before = qrlist.qrdata.len();
@@ -6640,12 +6640,9 @@ mod tests {
             for (axis, lines) in found.iter().enumerate() {
                 let start = [x0, y0];
                 let core = start[1 - axis] + 2 * MODULE..start[1 - axis] + 5 * MODULE;
-                assert!(
-                    lines
-                        .iter()
-                        .map(|l| l.pos[1 - axis] >> 2)
-                        .eq(core.map(|c| c as i32))
-                );
+                let across: Vec<_> = lines.iter().map(|l| l.pos[1 - axis]).collect();
+                let middles: Vec<_> = core.map(|c| c as i32 * 4 + 2).collect();
+                assert_eq!(across, middles);
                 for line in lines {
                     assert_eq!(line.pos[axis], (start[axis] + 2 * MODULE) as i32 * 4);
                     assert_eq!((line.len, line.boffs, line.eoffs), (36, 18, 18));
