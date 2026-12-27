@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.8.2](https://github.com/eventualbuddha/zedbar/compare/v0.8.1...v0.8.2) (2026-12-27)
+
+
+### Bug Fixes
+
+* **qrcode,sqcode:** bound finder region work and check SQ sample bounds ([2658e8f](https://github.com/eventualbuddha/zedbar/commit/2658e8fce2db26f765176fb8d97410e0b9e9f684))
+* **qrcode,sqcode:** bound finder region work and check SQ sample bounds ([12a6d5a](https://github.com/eventualbuddha/zedbar/commit/12a6d5ab2c1c87ad4b6e767a25600eb7480da5e6))
+* **qrcode:** read large QR codes seen at an angle ([0ebf5dc](https://github.com/eventualbuddha/zedbar/commit/0ebf5dc2239a68c9a05e9ac4e421c419d219e16f))
+* **qrcode:** read photos that hold dozens of QR codes ([539936b](https://github.com/eventualbuddha/zedbar/commit/539936b9c629e7dc47059a5ad6e4ef34cb92b9be))
+* **qrcode:** stop reading Japanese text as Chinese when no encoding is given ([47e7d3b](https://github.com/eventualbuddha/zedbar/commit/47e7d3b023baf75508eec6ec78c2443cfec2f3ac))
+
+
+### Performance Improvements
+
+* **sqcode:** cut retry time by 30% with a faster search for SQ codes ([dc164fb](https://github.com/eventualbuddha/zedbar/commit/dc164fbe221093022304f888761b90527bf2d676))
+
 ## [0.8.1](https://github.com/eventualbuddha/zedbar/compare/v0.8.0...v0.8.1) (2026-12-26)
 
 
