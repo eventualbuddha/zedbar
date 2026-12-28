@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.8.4](https://github.com/eventualbuddha/zedbar/compare/v0.8.3...v0.8.4) (2026-12-28)
+
+
+### Bug Fixes
+
+* **qrcode:** read small QR codes on dark or white pages ([411d3c2](https://github.com/eventualbuddha/zedbar/commit/411d3c200c7443d35dd8d302285d9dcbf2b8059a))
+
+
+### Performance Improvements
+
+* **qrcode:** scan pages that hold a small code about 25% faster ([3267bd6](https://github.com/eventualbuddha/zedbar/commit/3267bd6ed71ad1494c2fe44a00138e1a39e2be0b))
+* **scan:** stop region retries taking 20+ seconds on large photos ([ab44898](https://github.com/eventualbuddha/zedbar/commit/ab44898fb5f435f81f527af67008907a83f8e269))
+
 ## [0.8.3](https://github.com/eventualbuddha/zedbar/compare/v0.8.2...v0.8.3) (2026-12-27)
 
 
