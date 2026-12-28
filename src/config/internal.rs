@@ -70,9 +70,9 @@ pub(crate) struct ScannerConfig {
     /// Vertical scan density
     pub(crate) y_density: u32,
 
-    /// Look for QR codes without scan lines first
+    /// The QR scan mode in effect: `Standard` if any symbology needs the scan lines
     #[cfg(feature = "qrcode")]
-    pub(crate) fast_qr_first: bool,
+    pub(crate) qr_scan_mode: QrScanMode,
 }
 
 impl Default for ScannerConfig {
@@ -83,7 +83,7 @@ impl Default for ScannerConfig {
             x_density: 1,
             y_density: 1,
             #[cfg(feature = "qrcode")]
-            fast_qr_first: false,
+            qr_scan_mode: QrScanMode::Standard,
         }
     }
 }
@@ -122,8 +122,11 @@ impl From<&DecoderConfig> for DecoderState {
                 x_density: config.x_density,
                 y_density: config.y_density,
                 #[cfg(feature = "qrcode")]
-                fast_qr_first: config.qr_scan_mode == QrScanMode::FastFirst
-                    && config.can_scan_fast_first(),
+                qr_scan_mode: if config.can_scan_fast_first() {
+                    config.qr_scan_mode
+                } else {
+                    QrScanMode::Standard
+                },
             },
         }
     }

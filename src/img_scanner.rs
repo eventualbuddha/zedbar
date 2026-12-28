@@ -23,7 +23,7 @@ use crate::decoder::DatabarDecoder;
 #[cfg(feature = "i25")]
 use crate::decoder::I25Decoder;
 #[cfg(feature = "qrcode")]
-use crate::decoder::QrFinder;
+use crate::{config::QrScanMode, decoder::QrFinder};
 
 #[cfg(feature = "qrcode")]
 use crate::finder::find_qr;
@@ -987,18 +987,19 @@ impl ImageScanner {
         // For now, we'll handle this differently - the image will get a clone of the results
 
         #[cfg(feature = "qrcode")]
-        let searched = if self.config.scanner.fast_qr_first && self.decode_linear {
-            match self.qr.decode_quickly(img) {
-                Ok(mut symbols) => {
-                    self.last_qr_finder_regions.clear();
-                    symbols.extend(self.decode_sq(img));
-                    return symbols;
+        let searched =
+            if self.config.scanner.qr_scan_mode == QrScanMode::FastFirst && self.decode_linear {
+                match self.qr.decode_quickly(img) {
+                    Ok(mut symbols) => {
+                        self.last_qr_finder_regions.clear();
+                        symbols.extend(self.decode_sq(img));
+                        return symbols;
+                    }
+                    Err(searched) => Some(searched),
                 }
-                Err(searched) => Some(searched),
-            }
-        } else {
-            None
-        };
+            } else {
+                None
+            };
 
         let w = img.width;
         let h = img.height;
