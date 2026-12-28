@@ -10,7 +10,7 @@ use std::{
     cell::LazyCell,
     collections::{HashSet, VecDeque},
     mem::swap,
-    ops::Range,
+    ops::{Range, RangeInclusive},
 };
 
 use crate::decoder::BBox;
@@ -64,13 +64,20 @@ fn small_version_slack(version: i32) -> i32 {
     (version / 6).max(1)
 }
 
-/// How far estimated versions may be apart, or from the version read from the
-/// image, given projective distortion and radial distortion from the lens.
+/// How far the versions estimated along the two axes of a finder may be apart,
+/// or one of them from the version read from the image, given projective
+/// distortion and radial distortion from the lens.
 ///
 /// A version is estimated from the size of a module, so the same error in that
 /// size moves a large version much further than a small one.
 fn large_version_slack(version: i32) -> i32 {
     (version / 3).max(3)
+}
+
+/// How far the versions estimated at two finders may be apart. Modules look
+/// larger at the finder nearer to the camera.
+fn tilted_version_slack(version: i32) -> i32 {
+    (version / 3).max(4)
 }
 
 /// Whether two versions are further apart than `slack` allows for the larger.
@@ -92,6 +99,18 @@ fn choose_version(fields: [(i32, i32); 2]) -> Option<i32> {
         })
         .min_by_key(|&(read, estimate)| (read - estimate).abs())
         .map(|(read, _)| read)
+}
+
+/// The version of a code whose finders are `width` apart, given the size of a
+/// module, or `None` if no code fits. The module may look so large at a finder
+/// close to the camera that a version 1 code seems smaller than that.
+fn estimate_version(width: i32, module: i32) -> Option<i32> {
+    let beyond_finders = width.wrapping_sub(module.wrapping_mul(8));
+    if beyond_finders < 0 {
+        return None;
+    }
+    let version = (beyond_finders / module.wrapping_shl(2)).max(1);
+    (version <= 40 + large_version_slack(40)).then_some(version)
 }
 
 /// Upper bound on the undecoded finder regions reported from one scan.
@@ -1549,10 +1568,9 @@ impl qr_finder {
         // This is done independently using the extents along each axis.
         // If either falls significantly outside the valid range (1 to 40), reject the
         // configuration.
-        let uversion = (_width.wrapping_sub(usize.wrapping_mul(8))) / (usize.wrapping_shl(2));
-        if !(1..=40 + large_version_slack(40)).contains(&uversion) {
+        let Some(uversion) = estimate_version(_width, usize) else {
             return -1;
-        }
+        };
 
         // Now do the same for the other axis.
         let mut nvsize = nsums[2].wrapping_add(nsums[3]);
@@ -1566,10 +1584,9 @@ impl qr_finder {
             return -1;
         }
 
-        let vversion = (_height.wrapping_sub(vsize.wrapping_mul(8))) / (vsize.wrapping_shl(2));
-        if !(1..=40 + large_version_slack(40)).contains(&vversion) {
+        let Some(vversion) = estimate_version(_height, vsize) else {
             return -1;
-        }
+        };
 
         // If the estimated version using extents along one axis is significantly
         // different than the estimated version along the other axis, then the axes
@@ -5028,15 +5045,15 @@ impl QrReader {
 
             // If the estimated versions are significantly different, reject the
             // configuration
-            if versions_differ(ur.eversion[1], dl.eversion[0], large_version_slack) {
+            if versions_differ(ur.eversion[1], dl.eversion[0], tilted_version_slack) {
                 continue;
             }
 
             ul.o = qr_aff_unproject(&aff, ul.center().pos[0], ul.center().pos[1]);
             ul.edge_pts_aff_classify(&aff);
             if ul.estimate_module_size_and_version(1 << res, 1 << res) < 0
-                || versions_differ(ul.eversion[1], ur.eversion[1], large_version_slack)
-                || versions_differ(ul.eversion[0], dl.eversion[0], large_version_slack)
+                || versions_differ(ul.eversion[1], ur.eversion[1], tilted_version_slack)
+                || versions_differ(ul.eversion[0], dl.eversion[0], tilted_version_slack)
             {
                 continue;
             }
@@ -5086,13 +5103,16 @@ impl QrReader {
 
             // If we have a small version (less than 7), there's no encoded version
             // information. If the estimated version on the two corners matches and is
-            // sufficiently small, we assume this is the case.
-            let ur_version = if ur.eversion[1] == dl.eversion[0] && ur.eversion[1] < 7 {
-                ur.eversion[1]
+            // sufficiently small, we assume this is the case. If they differ and no
+            // version can be read, the code may have any small version between them.
+            let smaller = ur.eversion[1].min(dl.eversion[0]);
+            let larger = ur.eversion[1].max(dl.eversion[0]);
+            let versions = if smaller == larger && larger < 7 {
+                smaller..=larger
             } else {
                 // If the estimated versions are significantly different, reject the
                 // configuration
-                if versions_differ(ur.eversion[1], dl.eversion[0], large_version_slack) {
+                if versions_differ(ur.eversion[1], dl.eversion[0], tilted_version_slack) {
                     continue;
                 }
 
@@ -5100,7 +5120,14 @@ impl QrReader {
                 let ur_read = qr_finder_version_decode(&ur, &hom, img, _width, _height, 0);
                 let dl_read = qr_finder_version_decode(&dl, &hom, img, _width, _height, 1);
                 match choose_version([(ur_read, ur.eversion[1]), (dl_read, dl.eversion[0])]) {
-                    Some(version) => version,
+                    Some(version) => version..=version,
+                    None if smaller < 7 => {
+                        let larger = larger.min(6);
+                        // Each version is another attempt at decoding.
+                        let more = u64::from((larger - smaller).unsigned_abs());
+                        self.budget.spend(more * SearchBudget::ATTEMPT);
+                        smaller..=larger
+                    }
                     None => continue,
                 }
             };
@@ -5117,11 +5144,11 @@ impl QrReader {
 
             fmt_info = qr_finder_fmt_info_decode(&ul, &ur, &dl, &hom, img, _width, _height);
             if fmt_info < 0
-                || qrdata.decode(
+                || qrdata.decode_any_version(
                     &ul.center().pos,
                     &ur.center().pos,
                     &dl.center().pos,
-                    ur_version,
+                    versions.clone(),
                     fmt_info,
                     img,
                     _width,
@@ -5164,11 +5191,11 @@ impl QrReader {
                 bbox[2][1] = t;
                 qrdata.bbox = bbox;
 
-                if qrdata.decode(
+                if qrdata.decode_any_version(
                     &ul.center().pos,
                     &dl.center().pos,
                     &ur.center().pos,
-                    ur_version,
+                    versions.clone(),
                     fmt_info,
                     img,
                     _width,
@@ -5180,7 +5207,7 @@ impl QrReader {
                 }
             }
 
-            return Ok(ur_version);
+            return Ok(i32::from(qrdata.version));
         }
 
         Err(unread)
@@ -6381,6 +6408,30 @@ impl qr_code_data {
         self.version = version as u8;
         self.ecc_level = ecc_level as u8;
         parsed
+    }
+
+    /// Decodes a code that may have any of `versions`. Returns -1 if none fits.
+    #[allow(clippy::too_many_arguments)]
+    fn decode_any_version(
+        &mut self,
+        ul_pos: &qr_point,
+        ur_pos: &qr_point,
+        dl_pos: &qr_point,
+        mut versions: RangeInclusive<i32>,
+        fmt_info: i32,
+        img: &[u8],
+        width: i32,
+        height: i32,
+        refine: bool,
+    ) -> i32 {
+        let bbox = self.bbox;
+        let read = versions.any(|version| {
+            self.bbox = bbox;
+            self.decode(
+                ul_pos, ur_pos, dl_pos, version, fmt_info, img, width, height, refine,
+            ) >= 0
+        });
+        if read { 0 } else { -1 }
     }
 
     /// Clear a QR code data structure.
@@ -7961,6 +8012,68 @@ mod tests {
                 let dark = near(u, 0) && near(v, 0) && code[(v * modules + u) as usize];
                 *pixel = if dark { 20 } else { 235 };
             }
+        }
+    }
+
+    #[test]
+    fn version_1_is_the_smallest_estimate_unless_finders_overlap() {
+        let cases = [
+            (140, 10, Some(1)),
+            (220, 10, Some(3)),
+            (140, 13, Some(1)),
+            (140, 17, Some(1)),
+            (140, 18, None),
+            (2240, 10, None),
+        ];
+        for (width, module, expected) in cases {
+            assert_eq!(
+                estimate_version(width, module),
+                expected,
+                "{width} {module}"
+            );
+        }
+    }
+
+    /// Draws a code whose modules shrink by `tilt` from left to right and from
+    /// top to bottom, and scans it.
+    fn scan_tilted(version: i16, tilt: [f64; 2]) -> Vec<Vec<u8>> {
+        const SIZE: usize = 700;
+        let code = qrcode::QrCode::with_version(
+            b"tilted",
+            qrcode::Version::Normal(version),
+            qrcode::EcLevel::M,
+        )
+        .unwrap();
+        let (code, modules) = (code.to_colors(), code.width() as i64);
+        let page: Vec<u8> = (0..SIZE * SIZE)
+            .map(|i| {
+                let [x, y] = [i % SIZE, i / SIZE].map(|p| (p as f64 + 0.5 - 100.0) / 500.0);
+                let scale = 1.0 - tilt[0] * x - tilt[1] * y;
+                let [u, v] = [x, y].map(|p| (p / scale * modules as f64).floor() as i64);
+                let inside = |m: i64| (0..modules).contains(&m);
+                let dark = inside(u)
+                    && inside(v)
+                    && code[(v * modules + u) as usize] == qrcode::Color::Dark;
+                if dark { 20 } else { 235 }
+            })
+            .collect();
+        let mut image = crate::Image::from_gray(&page, SIZE as u32, SIZE as u32).unwrap();
+        let config = crate::DecoderConfig::new().enable(crate::config::QrCode);
+        let result = crate::Scanner::with_config(config).scan(&mut image);
+        result.symbols().iter().map(|s| s.data().to_vec()).collect()
+    }
+
+    #[test]
+    fn tilted_codes_are_read() {
+        let cases = [
+            (1, [0.1, -0.2]),
+            (1, [-0.1, 0.3]),
+            (4, [0.1, 0.6]),
+            (8, [0.0, 0.2]),
+        ];
+        for (version, tilt) in cases {
+            let read = scan_tilted(version, tilt);
+            assert_eq!(read, [b"tilted"], "version {version}, tilt {tilt:?}");
         }
     }
 
