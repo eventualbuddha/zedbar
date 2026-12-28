@@ -3432,6 +3432,91 @@ fn qr_sampling_grid_sample(
     _data_bits
 }
 
+/// Whether at least 3 in 5 timing pattern modules have the right color. About
+/// half of them do where there is no code.
+fn qr_timing_is_plausible(
+    grid: &qr_sampling_grid,
+    dim: i32,
+    mask: &[u8],
+    width: i32,
+    height: i32,
+) -> bool {
+    let bit = |u, v| qr_sampling_grid_get_bit(grid, mask, width, height, u, v);
+    let timing = 6 << QR_TIMING_SUBPREC;
+    let right: i32 = (8..dim - 8)
+        .map(|i| {
+            let (at, dark) = (i << QR_TIMING_SUBPREC, 1 - (i & 1));
+            i32::from(bit(at, timing) == dark) + i32::from(bit(timing, at) == dark)
+        })
+        .sum();
+    right * 5 >= 2 * (dim - 16) * 3
+}
+
+/// Sample the data bits from the average gray level of each module, compared
+/// with a threshold from the modules around it. `du` and `dv` move the module
+/// centers, in `QR_TIMING_SUBPREC` units.
+#[allow(clippy::too_many_arguments)]
+fn qr_sampling_grid_average(
+    grid: &qr_sampling_grid,
+    dim: usize,
+    fmt_info: i32,
+    gray: &[u8],
+    width: i32,
+    height: i32,
+    du: &[i32],
+    dv: &[i32],
+) -> Vec<u32> {
+    let mut levels = vec![0i32; dim * dim];
+    for u in 0..dim {
+        for v in 0..dim {
+            let cell = &grid.cells[qr_sampling_grid_cell_index(grid, v as i32)]
+                [qr_sampling_grid_cell_index(grid, u as i32)];
+            let mut sum = 0;
+            for a in -1..=1 {
+                for b in -1..=1 {
+                    let p = qr_hom_cell_project_wide(
+                        cell,
+                        ((u as i32) << QR_TIMING_SUBPREC) + du[u] + 2 * a,
+                        ((v as i32) << QR_TIMING_SUBPREC) + dv[v] + 2 * b,
+                        QR_TIMING_SUBPREC,
+                    );
+                    let x = (p[0] >> QR_FINDER_SUBPREC).clamp(0, width - 1);
+                    let y = (p[1] >> QR_FINDER_SUBPREC).clamp(0, height - 1);
+                    sum += i32::from(gray[(y * width + x) as usize]);
+                }
+            }
+            levels[u * dim + v] = sum;
+        }
+    }
+    let mut bits = qr_make_data_mask(dim, fmt_info & 7);
+    let stride = (dim + QR_INT_BITS as usize - 1) >> QR_INT_LOGBITS as usize;
+    let around = |i: usize| i.saturating_sub(3)..(i + 4).min(dim);
+    for u in 0..dim {
+        for v in 0..dim {
+            if qr_sampling_grid_is_in_fp(grid, dim, u as i32, v as i32) {
+                continue;
+            }
+            // Halfway between the average dark and the average light module.
+            let near = || around(u).flat_map(|a| &levels[a * dim..][around(v)]);
+            let count = (around(u).len() * around(v).len()) as i32;
+            let sum: i32 = near().sum();
+            let (mut dark, mut darks) = (0, 0);
+            for level in near().filter(|&&level| level < sum / count) {
+                dark += level;
+                darks += 1;
+            }
+            let threshold = if darks == 0 {
+                sum / count
+            } else {
+                (dark / darks + (sum - dark) / (count - darks)) / 2
+            };
+            let bit = u32::from(levels[u * dim + v] < threshold);
+            bits[u * stride + (v >> QR_INT_LOGBITS)] ^= bit << (v & (QR_INT_BITS as usize - 1));
+        }
+    }
+    bits
+}
+
 /// Sub-module precision of the timing-pattern grid correction: offsets and
 /// scan positions are in eighths of a module.
 const QR_TIMING_SUBPREC: i32 = 3;
@@ -4535,6 +4620,11 @@ pub(crate) struct QrReader {
     unread: Vec<[usize; 3]>,
     /// The unread triplets of finished searches, with each search's centers.
     unread_searches: Vec<(Vec<qr_finder_center>, Vec<[usize; 3]>)>,
+    /// What was located since they were last taken, but failed error correction.
+    misreads: Vec<Misread>,
+    /// How many modules may still be averaged, in the current image or in all
+    /// region crops together.
+    averages_left: u64,
     /// The symbols of each scan that read a code with a local mask, until
     /// they are taken. `decode` returns only what it read without one.
     pub(crate) local_symbols: Vec<Symbol>,
@@ -4554,6 +4644,8 @@ impl Default for QrReader {
             region_budget: None,
             unread: Vec::new(),
             unread_searches: Vec::new(),
+            misreads: Vec::new(),
+            averages_left: 0,
             local_symbols: Vec::new(),
             #[cfg(test)]
             total_spent: 0,
@@ -4599,6 +4691,10 @@ fn is_nearly_parallelogram(code: &qr_code_data) -> bool {
 /// read no more than one pixel in this many of the image's.
 const PATCHES_SHARE: usize = 2;
 
+/// How many modules may be averaged in one image, and again in all of its
+/// region crops together: enough for eight codes of the largest version.
+const MAX_AVERAGED_MODULES: u64 = 8 * 177 * 177;
+
 /// Local masks may cover at most one pixel in this many of the image's.
 const LOCAL_MASK_SHARE: usize = 2;
 
@@ -4609,6 +4705,17 @@ pub(crate) enum Unread {
     Geometry,
     /// The centers fit a code, but reading it from the mask failed.
     Mask,
+}
+
+/// A code whose finders and format information were read, but whose data was
+/// not.
+struct Misread {
+    /// The upper left, upper right and lower left finder.
+    centers: [qr_point; 3],
+    bbox: [qr_point; 4],
+    /// The versions the code may have.
+    versions: RangeInclusive<i32>,
+    fmt_info: i32,
 }
 
 /// What came of searching one set of finder lines.
@@ -4810,6 +4917,7 @@ fn likely_triplets(centers: &[qr_finder_center], budget: &mut SearchBudget) -> V
 impl QrReader {
     /// Makes the images scanned until `end_regions` share one search budget.
     pub(crate) fn begin_regions(&mut self) {
+        self.averages_left = MAX_AVERAGED_MODULES;
         self.region_budget = Some(RegionBudget::new());
     }
 
@@ -5132,6 +5240,7 @@ impl QrReader {
                 }
             };
 
+            let ul_pos = ul.center().pos;
             ul.edge_pts_hom_classify(&hom);
             let width = ur.o[0] - dl.o[0];
             let height = dl.o[1] - ul.o[1];
@@ -5142,6 +5251,12 @@ impl QrReader {
                 continue;
             }
 
+            let misread = |ur: &qr_finder, dl: &qr_finder, bbox, fmt_info| Misread {
+                centers: [ul_pos, ur.center().pos, dl.center().pos],
+                bbox,
+                versions: versions.clone(),
+                fmt_info,
+            };
             fmt_info = qr_finder_fmt_info_decode(&ul, &ur, &dl, &hom, img, _width, _height);
             if fmt_info < 0
                 || qrdata.decode_any_version(
@@ -5156,6 +5271,10 @@ impl QrReader {
                     self.timing_correction,
                 ) < 0
             {
+                if fmt_info >= 0 {
+                    self.misreads.push(misread(&ur, &dl, bbox, fmt_info));
+                }
+
                 // The code may be flipped.
                 // Try again, swapping the UR and DL centers.
                 // We should get a valid version either way, so it's relatively cheap to
@@ -5203,6 +5322,7 @@ impl QrReader {
                     self.timing_correction,
                 ) < 0
                 {
+                    self.misreads.push(misread(&dl, &ur, bbox, fmt_info));
                     continue;
                 }
             }
@@ -5471,7 +5591,16 @@ impl QrReader {
         let mut qrlist = qr_code_data_list::default();
 
         let mask = LazyCell::new(|| binarize(&img.data, width, height, 0));
+        self.misreads.clear();
+        if self.region_budget.is_none() {
+            self.averages_left = MAX_AVERAGED_MODULES;
+        }
+        let mut averaged = qr_code_data_list::default();
         let first = self.search_with_mask(&lines, &mut qrlist, &mask, img);
+        // Using the mask at all binarizes the whole image.
+        if !self.misreads.is_empty() {
+            self.read_averages(&mut averaged, &qrlist, &mask, img);
+        }
         let mut regions = first.fail_regions;
 
         // Uneven light across a code can need a smaller binarization window.
@@ -5486,6 +5615,9 @@ impl QrReader {
                 window = smaller;
                 let mask = LazyCell::new(|| binarize(&img.data, width, height, shift));
                 self.search_with_mask(&lines, &mut qrlist, &mask, img);
+                if !self.misreads.is_empty() {
+                    self.read_averages(&mut averaged, &qrlist, &mask, img);
+                }
             }
         }
 
@@ -5499,7 +5631,12 @@ impl QrReader {
 
         // A page much lighter or darker than a small code sets the threshold
         // in place of the code.
-        if self.decode_locally(&mut qrlist, &img.data, width, height) > 0 {
+        averaged
+            .qrdata
+            .retain(|code| !code.center().is_some_and(|c| qrlist.covers(&c)));
+        let reads = averaged.qrdata.len();
+        qrlist.qrdata.append(&mut averaged.qrdata);
+        if reads + self.decode_locally(&mut qrlist, img, width, height) > 0 {
             self.local_symbols.extend(qrlist.extract_text());
         }
 
@@ -5582,6 +5719,8 @@ impl QrReader {
         );
         let (w, h) = (width as i32, height as i32);
         self.match_centers(qrlist, &mut centers, 0, &mask, w, h, triplet_fail_regions);
+        // The whole mask is used next if anything is left to read.
+        self.misreads.clear();
         let read = &qrlist.qrdata[before.2..];
         if !read.is_empty()
             && read.iter().all(is_nearly_parallelogram)
@@ -5597,6 +5736,42 @@ impl QrReader {
         false
     }
 
+    /// Retries what was located on `mask` but misread, with the average of each
+    /// module's gray levels instead of a single pixel of the mask.
+    fn read_averages(
+        &mut self,
+        averaged: &mut qr_code_data_list,
+        qrlist: &qr_code_data_list,
+        mask: &[u8],
+        img: &ImageData,
+    ) {
+        for misread in std::mem::take(&mut self.misreads) {
+            let covered = |list: &qr_code_data_list| misread.centers.iter().any(|c| list.covers(c));
+            if covered(qrlist) || covered(averaged) {
+                continue;
+            }
+            let modules = |version: i32| u64::from((17 + 4 * version).unsigned_abs().pow(2));
+            let work = misread.versions.clone().map(modules).sum();
+            if self.averages_left < work {
+                break;
+            }
+            self.averages_left -= work;
+            let mut code = qr_code_data::default();
+            if code.decode_averages(
+                &misread,
+                mask,
+                &img.data,
+                img.width as i32,
+                img.height as i32,
+            ) {
+                for point in code.bbox.as_mut_slice() {
+                    *point = point.map(|p| p >> QR_FINDER_SUBPREC);
+                }
+                averaged.qrdata.push(code);
+            }
+        }
+    }
+
     /// Retries the unread triplets, smallest first, each against a mask of
     /// its surroundings made with a window of 4 to 8 of its modules: wider
     /// than the core of a finder, and reaching no further from the code than
@@ -5605,10 +5780,11 @@ impl QrReader {
     fn decode_locally(
         &mut self,
         qrlist: &mut qr_code_data_list,
-        gray: &[u8],
+        img: &ImageData,
         width: usize,
         height: usize,
     ) -> usize {
+        let gray = &img.data;
         let mut searches = std::mem::take(&mut self.unread_searches);
         let mut triplets: Vec<(usize, [usize; 3])> = Vec::new();
         for (i, (_, unread)) in searches.iter().enumerate() {
@@ -5668,6 +5844,14 @@ impl QrReader {
             let (w, h) = (width as i32, height as i32);
             let centers = &mut searches[search].0;
             let attempt = self.try_configuration(&mut qrdata, Some(&mask), w, h, centers, triplet);
+            let before = qrlist.qrdata.len();
+            let mut averaged = qr_code_data_list::default();
+            if attempt.is_err() {
+                self.read_averages(&mut averaged, qrlist, &mask, img);
+            }
+            self.misreads.clear();
+            qrlist.qrdata.append(&mut averaged.qrdata);
+            reads += qrlist.qrdata.len() - before;
             for y in rows {
                 mask[y * width..][columns.clone()].fill(0);
             }
@@ -6432,6 +6616,69 @@ impl qr_code_data {
             ) >= 0
         });
         if read { 0 } else { -1 }
+    }
+
+    /// Decodes `misread` from the average gray level of each module.
+    fn decode_averages(
+        &mut self,
+        misread: &Misread,
+        mask: &[u8],
+        gray: &[u8],
+        width: i32,
+        height: i32,
+    ) -> bool {
+        let [ul, ur, dl] = &misread.centers;
+        let fmt_info = misread.fmt_info;
+        let ecc_level = (fmt_info >> 3) ^ 1;
+        misread.versions.clone().any(|version| {
+            let mut grid = qr_sampling_grid {
+                cells: Vec::new(),
+                fpmask: Vec::new(),
+                cell_limits: [0; 6],
+            };
+            self.bbox = misread.bbox;
+            qr_sampling_grid_init(
+                &mut grid,
+                version,
+                ul,
+                ur,
+                dl,
+                &mut self.bbox,
+                mask,
+                width,
+                height,
+            );
+            let dim = 17 + (version << 2) as usize;
+            let read = |du: &[i32], dv: &[i32]| {
+                let bits =
+                    qr_sampling_grid_average(&grid, dim, fmt_info, gray, width, height, du, dv);
+                qr_correct_blocks(version, ecc_level, &bits, &grid.fpmask, dim).ok()
+            };
+            if !qr_timing_is_plausible(&grid, dim as i32, mask, width, height) {
+                return false;
+            }
+            let centered = vec![0; dim];
+            let corrected = read(&centered, &centered).or_else(|| {
+                let (du, dv) = qr_timing_offsets(&grid, version, mask, width, height)?;
+                read(&du, &dv)
+            });
+            let Some((data, _)) = corrected else {
+                return false;
+            };
+            if self.parse(version, &data) < 0 {
+                self.clear();
+                return false;
+            }
+            self.version = version as u8;
+            self.ecc_level = ecc_level as u8;
+            true
+        })
+    }
+
+    /// The middle of a code whose corners are in pixels, in subpixels.
+    fn center(&self) -> Option<qr_point> {
+        let [ul, _, _, dr] = self.bbox;
+        Some([0, 1].map(|i| ((ul[i] + dr[i]) / 2) << QR_FINDER_SUBPREC))
     }
 
     /// Clear a QR code data structure.
@@ -7282,6 +7529,82 @@ mod tests {
         binarize(gray, w as usize, h as usize, 0)
     }
 
+    fn image_data(gray: &[u8], width: usize, height: usize) -> ImageData {
+        ImageData {
+            width: width as u32,
+            height: height as u32,
+            data: gray.to_vec(),
+        }
+    }
+
+    /// A code with a sixth of its pixels flipped, except around its finders.
+    fn speckled(payload: &[u8]) -> ImageData {
+        const MODULE: i32 = 6;
+        let (mut gray, w, h, dim) = rendered(payload, 1, qrcode::EcLevel::Q, MODULE);
+        let mut state = 1u32;
+        for y in 0..h {
+            for x in 0..w {
+                let [u, v] = [x, y].map(|p| p / MODULE - 4);
+                let near_finder = (u < 9 || u >= dim - 8) && v < 9 || u < 9 && v >= dim - 8;
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                if !near_finder && u < dim && v < dim && state >> 16 < 0x2AAA {
+                    gray[(y * w + x) as usize] ^= 0xFF;
+                }
+            }
+        }
+        image_data(&gray, w as usize, h as usize)
+    }
+
+    /// Finds the lines through the finders of `img` and decodes it.
+    fn decode_image(reader: &mut QrReader, img: &mut ImageData) -> (Vec<Symbol>, Vec<BBox>) {
+        let (w, h) = (img.width as usize, img.height as usize);
+        let mask = binarize(&img.data, w, h, 0);
+        for (lines, found) in reader
+            .finder_lines
+            .iter_mut()
+            .zip(finder_lines_in_mask(&mask, w, h))
+        {
+            lines.lines = found;
+        }
+        reader.decode(img)
+    }
+
+    #[test]
+    fn a_speckled_code_is_read_from_averages_and_kept_apart() {
+        let mut reader = QrReader::default();
+        let (symbols, regions) = decode_image(&mut reader, &mut speckled(b"speckled"));
+        assert!(symbols.is_empty());
+        assert!(!regions.is_empty());
+        let data: Vec<_> = reader.local_symbols.iter().map(|s| s.data()).collect();
+        assert_eq!(data, [b"speckled"]);
+    }
+
+    #[test]
+    fn timing_pattern_tells_a_code_from_none() {
+        let (gray, w, h, dim) = rendered(b"timing", 3, qrcode::EcLevel::M, 4);
+        let mut bin = binarized(&gray, w, h);
+        let grid = grid_for(&bin, w, h, 3, 4);
+        assert!(qr_timing_is_plausible(&grid, dim, &bin, w, h));
+        for color in [0, 0xFF] {
+            bin.fill(color);
+            assert!(!qr_timing_is_plausible(&grid, dim, &bin, w, h));
+        }
+    }
+
+    #[test]
+    fn averaging_stops_at_its_limit() {
+        let modules = 21 * 21;
+        for (left, expected) in [(modules - 1, 0), (modules, 1)] {
+            let mut img = speckled(b"speckled");
+            let mut reader = QrReader::default();
+            reader.begin_regions();
+            assert!(reader.next_region());
+            reader.averages_left = left;
+            let _ = decode_image(&mut reader, &mut img);
+            assert_eq!(reader.local_symbols.len(), expected, "{left} left");
+        }
+    }
+
     /// The center of module `(u, v)` of a render with a four-module quiet
     /// zone, in finder subpixels.
     fn module_center(u: i32, v: i32, module: i32) -> qr_point {
@@ -7925,7 +8248,10 @@ mod tests {
 
         let mut reader = QrReader::default();
         reader.unread_searches.push(unreadable_triplets(300));
-        assert_eq!(reader.decode_locally(&mut qrlist, &page, SIDE, SIDE), 0);
+        assert_eq!(
+            reader.decode_locally(&mut qrlist, &image_data(&page, SIDE, SIDE), SIDE, SIDE),
+            0
+        );
         assert_eq!(reader.total_spent, 256 * SearchBudget::ATTEMPT);
 
         // Retries have an allowance of their own.
@@ -7935,7 +8261,10 @@ mod tests {
         let budget = reader.region_budget.as_mut().unwrap();
         budget.local = SearchBudget(10 * SearchBudget::ATTEMPT);
         reader.unread_searches.push(unreadable_triplets(300));
-        assert_eq!(reader.decode_locally(&mut qrlist, &page, SIDE, SIDE), 0);
+        assert_eq!(
+            reader.decode_locally(&mut qrlist, &image_data(&page, SIDE, SIDE), SIDE, SIDE),
+            0
+        );
         let budget = reader.region_budget.unwrap();
         assert_eq!(budget.local.0, 0);
         assert_eq!(budget.region.0, RegionBudget::PER_REGION);
@@ -7957,7 +8286,12 @@ mod tests {
         reader
             .unread_searches
             .push((centers.to_vec(), vec![[0, 1, 2]]));
-        let _ = reader.decode_locally(&mut qr_code_data_list::default(), &page, SIDE, SIDE);
+        let _ = reader.decode_locally(
+            &mut qr_code_data_list::default(),
+            &image_data(&page, SIDE, SIDE),
+            SIDE,
+            SIDE,
+        );
         assert_eq!(reader.total_spent, 2 * SearchBudget::ATTEMPT);
     }
 
@@ -7967,7 +8301,12 @@ mod tests {
         let page = vec![255; SIDE * SIDE];
         let mut reader = QrReader::default();
         reader.unread_searches.push(unreadable_triplets(300));
-        let _ = reader.decode_locally(&mut qr_code_data_list::default(), &page, SIDE, SIDE);
+        let _ = reader.decode_locally(
+            &mut qr_code_data_list::default(),
+            &image_data(&page, SIDE, SIDE),
+            SIDE,
+            SIDE,
+        );
         let attempts = reader.total_spent / SearchBudget::ATTEMPT;
         // The codes alone would leave room for 22.
         assert_eq!(attempts, 18);
