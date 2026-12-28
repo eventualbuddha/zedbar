@@ -4,6 +4,8 @@
 //! optimized for fast runtime access without C compatibility constraints.
 
 use super::DecoderConfig;
+#[cfg(feature = "qrcode")]
+use super::QrScanMode;
 use crate::SymbolType;
 
 /// One slot per possible `SymbolType` discriminant, of which `Code128` is the largest.
@@ -67,6 +69,10 @@ pub(crate) struct ScannerConfig {
 
     /// Vertical scan density
     pub(crate) y_density: u32,
+
+    /// The QR scan mode in effect: `Standard` if any symbology needs the scan lines
+    #[cfg(feature = "qrcode")]
+    pub(crate) qr_scan_mode: QrScanMode,
 }
 
 impl Default for ScannerConfig {
@@ -76,6 +82,8 @@ impl Default for ScannerConfig {
             test_inverted: false,
             x_density: 1,
             y_density: 1,
+            #[cfg(feature = "qrcode")]
+            qr_scan_mode: QrScanMode::Standard,
         }
     }
 }
@@ -113,6 +121,12 @@ impl From<&DecoderConfig> for DecoderState {
                 test_inverted: config.test_inverted,
                 x_density: config.x_density,
                 y_density: config.y_density,
+                #[cfg(feature = "qrcode")]
+                qr_scan_mode: if config.can_scan_fast_first() {
+                    config.qr_scan_mode
+                } else {
+                    QrScanMode::Standard
+                },
             },
         }
     }

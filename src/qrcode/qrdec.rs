@@ -10,7 +10,7 @@ use std::{
     cell::LazyCell,
     collections::{HashSet, VecDeque},
     mem::swap,
-    ops::{Range, RangeInclusive},
+    ops::{Deref, Range, RangeInclusive},
 };
 
 use crate::decoder::BBox;
@@ -4718,6 +4718,13 @@ struct Misread {
     fmt_info: i32,
 }
 
+/// A mask of the whole image and the finder lines in it.
+#[derive(Default)]
+pub(crate) struct SearchedMask {
+    mask: Vec<u8>,
+    lines: [Vec<QrFinderLine>; 2],
+}
+
 /// What came of searching one set of finder lines.
 struct LineSearch {
     /// Regions that may hold a code that was not decoded.
@@ -5579,24 +5586,66 @@ impl QrReader {
         }
     }
 
+    /// Decodes QR codes using only the finder lines in the mask, before any
+    /// scan lines are read. If that reads none, or sees signs of one it did not
+    /// read, the image needs an ordinary scan, which can reuse the mask.
+    pub(crate) fn decode_quickly(&mut self, img: &ImageData) -> Result<Vec<Symbol>, SearchedMask> {
+        let (width, height) = (img.width as usize, img.height as usize);
+        if width == 0 || height == 0 {
+            return Err(SearchedMask::default());
+        }
+        let mask = binarize(&img.data, width, height, 0);
+        let lines = finder_lines_in_mask(&mask, width, height);
+        let mut qrlist = qr_code_data_list::default();
+        // A smaller budget, since an image that needs more is scanned again.
+        let search = self.search_lines(lines.clone(), &mut qrlist, &&mask, img, 4, false);
+        self.misreads.clear();
+        let unread_inside =
+            std::mem::take(&mut self.unread_searches)
+                .iter()
+                .any(|(centers, unread)| {
+                    unread
+                        .iter()
+                        .any(|triplet| !qrlist.rules_out(&triplet.map(|i| centers[i].pos)))
+                });
+        let symbols = qrlist.extract_text();
+        let incomplete = symbols
+            .iter()
+            .any(|symbol| symbol.symbol_type() == SymbolType::Partial);
+        if symbols.is_empty() || search.finders_left || unread_inside || incomplete {
+            self.reset();
+            return Err(SearchedMask { mask, lines });
+        }
+        Ok(symbols)
+    }
+
     /// Decode QR codes from an image.
     ///
     /// Returns decoded symbols plus candidate regions where QR finder
     /// patterns were detected but decoding failed. Each region is a
     /// bounding box suitable for cropping and upscaling before retry.
     /// Regions from different QR codes are kept separate.
-    pub(crate) fn decode(&mut self, img: &mut ImageData) -> (Vec<Symbol>, Vec<BBox>) {
+    ///
+    /// `searched` is what `decode_quickly` left of the image, if it was tried.
+    pub(crate) fn decode(
+        &mut self,
+        img: &mut ImageData,
+        searched: Option<SearchedMask>,
+    ) -> (Vec<Symbol>, Vec<BBox>) {
         let (width, height) = (img.width as usize, img.height as usize);
         let lines = std::mem::take(&mut self.finder_lines).map(|l| l.lines);
         let mut qrlist = qr_code_data_list::default();
 
-        let mask = LazyCell::new(|| binarize(&img.data, width, height, 0));
+        let (searched_mask, mask_lines) = searched.map(|s| (s.mask, s.lines)).unzip();
+        let mask = LazyCell::new(|| {
+            searched_mask.unwrap_or_else(|| binarize(&img.data, width, height, 0))
+        });
         self.misreads.clear();
         if self.region_budget.is_none() {
             self.averages_left = MAX_AVERAGED_MODULES;
         }
         let mut averaged = Vec::new();
-        let first = self.search_with_mask(&lines, &mut qrlist, &mask, img);
+        let first = self.search_with_mask(&lines, &mut qrlist, &mask, img, mask_lines);
         // Using the mask at all binarizes the whole image.
         if !self.misreads.is_empty() {
             self.read_averages(&mut averaged, &qrlist, &mask, img);
@@ -5614,7 +5663,7 @@ impl QrReader {
                 }
                 window = smaller;
                 let mask = LazyCell::new(|| binarize(&img.data, width, height, shift));
-                self.search_with_mask(&lines, &mut qrlist, &mask, img);
+                self.search_with_mask(&lines, &mut qrlist, &mask, img, None);
                 if !self.misreads.is_empty() {
                     self.read_averages(&mut averaged, &qrlist, &mask, img);
                 }
@@ -5871,7 +5920,7 @@ impl QrReader {
     }
 
     /// Decode codes from the scan lines' finder lines, and if any finders are
-    /// left, again with those found in the mask added. Returns the outcome of
+    /// left or `mask_lines` are given, again with those found in the mask added. Returns the outcome of
     /// the first search.
     fn search_with_mask(
         &mut self,
@@ -5879,17 +5928,21 @@ impl QrReader {
         qrlist: &mut qr_code_data_list,
         mask: &LazyCell<Vec<u8>, impl FnOnce() -> Vec<u8>>,
         img: &ImageData,
+        mask_lines: Option<[Vec<QrFinderLine>; 2]>,
     ) -> LineSearch {
         let (width, height) = (img.width as usize, img.height as usize);
         // Retries use only the first search's regions. Those found with the
         // mask add few codes for the time they take.
-        let first = self.search_lines(lines.clone(), qrlist, mask, img, 1);
+        // Patches spare binarizing the whole image, unless that is done already.
+        let in_patches = self.region_budget.is_none() && mask_lines.is_none();
+        let first = self.search_lines(lines.clone(), qrlist, mask, img, 1, in_patches);
 
         // Noise in a photo adds edges that hide most of a finder's lines, but
-        // leaves its mask intact.
-        if first.finders_left {
+        // leaves its mask intact. Lines already found in the mask may belong to
+        // a code that the scan lines do not show.
+        if first.finders_left || mask_lines.is_some() {
             let mut lines = lines.clone();
-            let found = finder_lines_in_mask(mask, width, height);
+            let found = mask_lines.unwrap_or_else(|| finder_lines_in_mask(mask, width, height));
             for (axis, (lines, found)) in lines.iter_mut().zip(found).enumerate() {
                 lines.extend(found);
                 lines.retain(|line| {
@@ -5900,7 +5953,7 @@ impl QrReader {
             }
             lines[0].sort_by_key(|l| (l.pos[1], l.pos[0]));
             // Clutter that used up one budget is unlikely to reward another.
-            self.search_lines(lines, qrlist, mask, img, 4);
+            self.search_lines(lines, qrlist, mask, img, 4, false);
         }
         first
     }
@@ -5912,9 +5965,10 @@ impl QrReader {
         &mut self,
         lines: [Vec<QrFinderLine>; 2],
         qrlist: &mut qr_code_data_list,
-        mask: &LazyCell<Vec<u8>, impl FnOnce() -> Vec<u8>>,
+        mask: &impl Deref<Target = Vec<u8>>,
         img: &ImageData,
         budget_divisor: u64,
+        in_patches: bool,
     ) -> LineSearch {
         let (width, height) = (img.width as usize, img.height as usize);
         let raw_bbox = Self::raw_finder_line_bbox(&lines);
@@ -5970,8 +6024,7 @@ impl QrReader {
         let found_before = qrlist.qrdata.len();
         let mut triplet_fail_regions: Vec<BBox> = Vec::new();
 
-        let whole_image = self.region_budget.is_none() && budget_divisor == 1;
-        let in_patches = whole_image
+        let in_patches = in_patches
             && self.match_centers_in_patches(
                 qrlist,
                 &centers,
@@ -7591,7 +7644,7 @@ mod tests {
         {
             lines.lines = found;
         }
-        reader.decode(img)
+        reader.decode(img, None)
     }
 
     #[test]
@@ -8894,6 +8947,25 @@ mod tests {
             qr_hom_project_alignment_to_corner(&[ul, ur, dl], &align, dim),
             Ok(expected_dr)
         );
+    }
+
+    #[test]
+    fn a_fast_search_leaves_no_misreads() {
+        let code = qrcode::QrCode::new("mirrored").unwrap();
+        let modules = code.width();
+        let side = (modules + 8) * 6;
+        let mut page = vec![235; side * side];
+        for (i, pixel) in page.iter_mut().enumerate() {
+            // Swapping the axes mirrors the code.
+            let [u, v] = [i / side, i % side].map(|p| (p / 6).wrapping_sub(4));
+            if u < modules && v < modules && code[(u, v)] == qrcode::Color::Dark {
+                *pixel = 25;
+            }
+        }
+        let mut reader = QrReader::default();
+        let symbols = reader.decode_quickly(&image_data(&page, side, side));
+        assert_eq!(symbols.map(|s| s.len()).ok(), Some(1));
+        assert!(reader.misreads.is_empty());
     }
 
     #[test]

@@ -23,7 +23,7 @@ use crate::decoder::DatabarDecoder;
 #[cfg(feature = "i25")]
 use crate::decoder::I25Decoder;
 #[cfg(feature = "qrcode")]
-use crate::decoder::QrFinder;
+use crate::{config::QrScanMode, decoder::QrFinder};
 
 #[cfg(feature = "qrcode")]
 use crate::finder::find_qr;
@@ -195,7 +195,7 @@ pub(crate) struct ImageScanner {
     #[cfg(feature = "qrcode")]
     last_qr_finder_regions: Vec<BBox>,
 
-    /// Whether the linear decoders see the edges, as they normally do.
+    /// Whether the linear decoders see the edges, as they do except in retries.
     decode_linear: bool,
 
     /// Type-safe scanner configuration
@@ -942,13 +942,16 @@ impl ImageScanner {
         self.qr.found_line(vert, line);
     }
 
-    /// SQ code handler - updates SQ reader configuration
-    ///
-    /// Gets the current SQ finder configuration from the decoder and passes it
-    /// to the SQ reader for processing.
-    #[cfg(feature = "sqcode")]
-    pub(crate) fn sq_handler(&mut self) {
-        self.sq.set_enabled(self.is_enabled(SymbolType::SqCode));
+    /// Reads an SQ code, if those are enabled.
+    #[cfg_attr(not(feature = "sqcode"), allow(clippy::unused_self))]
+    fn decode_sq(&mut self, _img: &mut ImageData) -> Option<Symbol> {
+        #[cfg(feature = "sqcode")]
+        {
+            self.sq.set_enabled(self.is_enabled(SymbolType::SqCode));
+            self.sq.decode(_img).ok().flatten()
+        }
+        #[cfg(not(feature = "sqcode"))]
+        None
     }
 
     /// Internal image scanning implementation
@@ -982,6 +985,21 @@ impl ImageScanner {
 
         // Share the symbol set with the image (we'll clone it at the end)
         // For now, we'll handle this differently - the image will get a clone of the results
+
+        #[cfg(feature = "qrcode")]
+        let searched =
+            if self.config.scanner.qr_scan_mode == QrScanMode::FastFirst && self.decode_linear {
+                match self.qr.decode_quickly(img) {
+                    Ok(mut symbols) => {
+                        self.last_qr_finder_regions.clear();
+                        symbols.extend(self.decode_sq(img));
+                        return symbols;
+                    }
+                    Err(searched) => Some(searched),
+                }
+            } else {
+                None
+            };
 
         let w = img.width;
         let h = img.height;
@@ -1051,19 +1069,15 @@ impl ImageScanner {
         // Decode QR and SQ codes
         #[cfg(feature = "qrcode")]
         {
-            let (qr_symbols, regions) = self.qr.decode(img);
+            let (qr_symbols, regions) = self.qr.decode(img, searched);
             for sym in qr_symbols {
                 self.add_symbol(sym);
             }
             self.last_qr_finder_regions = regions;
         }
 
-        #[cfg(feature = "sqcode")]
-        {
-            self.sq_handler();
-            if let Ok(Some(symbol)) = self.sq.decode(img) {
-                self.add_symbol(symbol);
-            }
+        if let Some(symbol) = self.decode_sq(img) {
+            self.add_symbol(symbol);
         }
 
         // Filter and merge EAN composite results

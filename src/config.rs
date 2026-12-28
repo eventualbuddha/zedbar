@@ -112,6 +112,32 @@ pub struct XDensity(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct YDensity(pub u32);
 
+/// How to search an image for QR codes
+#[cfg(feature = "qrcode")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum QrScanMode {
+    /// Read the scan lines of the image, then look for codes where they crossed
+    /// finder patterns.
+    #[default]
+    Standard,
+
+    /// Look for codes in a black-and-white copy of the image first, and do a
+    /// [`Standard`](Self::Standard) scan only if that reads none or shows signs
+    /// of one it did not read.
+    ///
+    /// This is several times faster on most photos of QR codes. The cost is
+    /// that a faint code can be missed, and its region not retried, if another
+    /// code in the image is read. A blank or nearly blank image can take
+    /// several times longer, since its scan lines are quick to read. The fast
+    /// search always looks at the whole image, whatever the
+    /// [`scan_density`](DecoderConfig::scan_density).
+    ///
+    /// This is the same as `Standard` if any linear symbology is enabled, since
+    /// those need the scan lines anyway.
+    FastFirst,
+}
+
 // ============================================================================
 // Capability Traits
 // ============================================================================
@@ -181,6 +207,8 @@ pub struct DecoderConfig {
     pub(crate) test_inverted: bool,
     pub(crate) x_density: u32,
     pub(crate) y_density: u32,
+    #[cfg(feature = "qrcode")]
+    pub(crate) qr_scan_mode: QrScanMode,
     pub(crate) retry_undecoded_regions: bool,
     pub(crate) retry_downscaled: bool,
     pub(crate) retry_smoothed: bool,
@@ -220,6 +248,8 @@ impl DecoderConfig {
             test_inverted: false,
             x_density: 1,
             y_density: 1,
+            #[cfg(feature = "qrcode")]
+            qr_scan_mode: QrScanMode::Standard,
             retry_undecoded_regions: false,
             retry_downscaled: false,
             retry_smoothed: false,
@@ -413,6 +443,26 @@ impl DecoderConfig {
         self.x_density = x;
         self.y_density = y;
         self
+    }
+
+    /// Set how to search for QR codes, which this also enables.
+    ///
+    /// Default: [`QrScanMode::Standard`].
+    #[cfg(feature = "qrcode")]
+    pub fn qr_scan_mode(mut self, mode: QrScanMode) -> Self {
+        self.qr_scan_mode = mode;
+        self.enable(QrCode)
+    }
+
+    /// Whether QR codes are enabled without any symbology that needs the scan
+    /// lines, so that [`QrScanMode::FastFirst`] has an effect.
+    #[cfg(feature = "qrcode")]
+    pub(crate) fn can_scan_fast_first(&self) -> bool {
+        self.is_enabled(SymbolType::QrCode)
+            && self
+                .enabled
+                .iter()
+                .all(|sym| matches!(sym, SymbolType::QrCode | SymbolType::SqCode))
     }
 
     /// Automatically retry undecoded QR finder regions by cropping and

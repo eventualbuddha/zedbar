@@ -186,6 +186,26 @@ The per-symbology setters (`set_length_limits`, `set_checksum`,
 `set_uncertainty`) auto-enable the symbology they target — if you've
 already mentioned a symbology by name, it's on.
 
+### Faster QR-Only Scans
+
+If you only need QR codes, `QrScanMode::FastFirst` looks for them in a
+black-and-white copy of the image first, and skips the slower standard scan if
+that reads every code it finds:
+
+```rust
+use zedbar::config::*;
+use zedbar::{DecoderConfig, Scanner};
+
+let config = DecoderConfig::new().qr_scan_mode(QrScanMode::FastFirst);
+let mut scanner = Scanner::with_config(config);
+```
+
+When that works, a photo typically scans more than three times as fast. Other
+photos get the standard scan too and take about as long as before, but a blank or
+nearly blank page can take several times longer. A faint code can be missed when a
+clearer one is in the same image. Enabling a linear symbology turns the fast
+search off, since those need the standard scan anyway.
+
 ### Small QR Codes in Large Images
 
 When a QR code is too small relative to the image (e.g. a QR code on a scanned page),

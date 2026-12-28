@@ -3,7 +3,7 @@
 use wasm_bindgen::prelude::*;
 
 use crate::SymbolType;
-use crate::config::DecoderConfig;
+use crate::config::{DecoderConfig, QrScanMode};
 use crate::image::Image;
 use crate::scanner::Scanner;
 use crate::symbol::Symbol;
@@ -38,6 +38,7 @@ pub struct ScanOptions {
     retry_undecoded_regions: Option<bool>,
     retry_downscaled: Option<bool>,
     retry_smoothed: Option<bool>,
+    qr_scan_mode: Option<String>,
     symbologies: Option<Vec<String>>,
 }
 
@@ -70,6 +71,19 @@ impl ScanOptions {
     #[wasm_bindgen(setter, js_name = "retrySmoothed")]
     pub fn set_retry_smoothed(&mut self, value: bool) {
         self.retry_smoothed = Some(value);
+    }
+
+    /// How to search for QR codes: `"standard"` (the default) or
+    /// `"fast-first"`, which looks in a black-and-white copy of the image and
+    /// does the standard scan only if that does not read every code it finds.
+    /// That is several times faster on most photos of QR codes, but can miss a
+    /// faint code next to a clear one and is slower on blank images.
+    ///
+    /// Scanning throws if this is `"fast-first"` and `symbologies` is anything
+    /// but `"QR-Code"`, with or without `"SQ-Code"`.
+    #[wasm_bindgen(setter, js_name = "qrScanMode")]
+    pub fn set_qr_scan_mode(&mut self, value: String) {
+        self.qr_scan_mode = Some(value);
     }
 
     /// Restrict scanning to the listed symbologies. When omitted, every
@@ -335,28 +349,43 @@ impl DecodeResult {
     }
 }
 
-fn build_scanner(options: Option<ScanOptions>) -> Result<Scanner, JsValue> {
-    let options = options.unwrap_or_default();
+fn build_config(options: &ScanOptions) -> Result<DecoderConfig, String> {
     let mut config = match &options.symbologies {
         Some(syms) => {
             let mut cfg = DecoderConfig::new();
             for name in syms {
-                let sym: SymbolType =
-                    name.parse()
-                        .map_err(|e: crate::symbol::ParseSymbolTypeError| {
-                            JsValue::from_str(&e.to_string())
-                        })?;
+                let sym: SymbolType = name
+                    .parse()
+                    .map_err(|e: crate::symbol::ParseSymbolTypeError| e.to_string())?;
                 cfg = cfg.enable_type(sym);
             }
             cfg
         }
         None => DecoderConfig::all(),
     };
-    config = config
+    match options.qr_scan_mode.as_deref() {
+        None | Some("standard") => {}
+        Some("fast-first") if config.can_scan_fast_first() => {
+            config = config.qr_scan_mode(QrScanMode::FastFirst);
+        }
+        Some("fast-first") => {
+            return Err(
+                "qrScanMode \"fast-first\" needs symbologies to be [\"QR-Code\"], with or without \"SQ-Code\""
+                    .to_owned(),
+            );
+        }
+        Some(mode) => return Err(format!("unknown qrScanMode: {mode:?}")),
+    }
+    Ok(config
         .retry_undecoded_regions(options.retry())
         .retry_downscaled(options.retry_downscaled())
-        .retry_smoothed(options.retry_smoothed());
-    Ok(Scanner::with_config(config))
+        .retry_smoothed(options.retry_smoothed()))
+}
+
+fn build_scanner(options: Option<ScanOptions>) -> Result<Scanner, JsValue> {
+    build_config(&options.unwrap_or_default())
+        .map(Scanner::with_config)
+        .map_err(|e| JsValue::from_str(&e))
 }
 
 /// Maximum width or height accepted by [`scan_image_bytes`].
@@ -501,5 +530,25 @@ mod tests {
             ),
             "expected InsufficientMemory, got: {err:?}"
         );
+    }
+
+    #[test]
+    fn fast_first_needs_qr_codes_without_linear_symbologies() {
+        let mode = |mode: &str, symbologies: Option<&[&str]>| {
+            build_config(&ScanOptions {
+                qr_scan_mode: Some(mode.to_owned()),
+                symbologies: symbologies.map(|s| s.iter().map(|&s| s.to_owned()).collect()),
+                ..Default::default()
+            })
+            .map(|config| config.qr_scan_mode)
+        };
+        let fast = Ok(QrScanMode::FastFirst);
+        assert_eq!(mode("fast-first", Some(&["QR-Code"])), fast);
+        assert_eq!(mode("fast-first", Some(&["QR-Code", "SQ-Code"])), fast);
+        for symbologies in [None, Some(&["QR-Code", "EAN-13"][..]), Some(&["SQ-Code"])] {
+            assert!(mode("fast-first", symbologies).is_err());
+            assert_eq!(mode("standard", symbologies), Ok(QrScanMode::Standard));
+        }
+        assert!(mode("fast", Some(&["QR-Code"])).is_err());
     }
 }
