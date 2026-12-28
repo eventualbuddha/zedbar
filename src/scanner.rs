@@ -179,6 +179,9 @@ pub struct Scanner {
     scanner: ImageScanner,
     retries: Vec<Retry>,
     /// The pixels of each image re-scanned so far, for tests to check limits by.
+    /// What the scans of the current image read with local masks. It is kept
+    /// from the retries, so that they run as if it had not been read.
+    local_symbols: Vec<Symbol>,
     #[cfg(test)]
     rescanned: Vec<u64>,
 }
@@ -291,6 +294,7 @@ impl Scanner {
         Self {
             scanner: ImageScanner::with_config(config),
             retries,
+            local_symbols: Vec::new(),
             #[cfg(test)]
             rescanned: Vec::new(),
         }
@@ -323,8 +327,12 @@ impl Scanner {
     /// image is smoothed with a 3x3 Gaussian and re-scanned once, which
     /// closes the halftone gaps that keep a scanned print from decoding. The
     /// same symbol filter applies.
+    ///
+    /// These re-scans take no account of a small QR code that could only be
+    /// read by leaving out the light of the page around it.
     pub fn scan(&mut self, image: &mut Image) -> ScanResult {
         let (mut symbols, raw_regions) = self.scanner.scan_image(image.as_mut_image());
+        self.local_symbols = self.scanner.take_local_symbols();
         let mut finder_regions: Vec<FinderRegion> = raw_regions
             .into_iter()
             .map(|(x, y, w, h)| FinderRegion {
@@ -363,6 +371,10 @@ impl Scanner {
             }
         }
 
+        for local in std::mem::take(&mut self.local_symbols) {
+            finder_regions.retain(|region| !covers_middle(&local, region));
+            add_local_symbol(&mut symbols, local);
+        }
         ScanResult::new(symbols, finder_regions)
     }
 
@@ -381,13 +393,16 @@ impl Scanner {
         self.rescanned
             .push(u64::from(derived.width()) * u64::from(derived.height()));
         let (mut found, _) = self.scanner.scan_image_2d(derived.as_mut_image());
-        if found.is_empty() {
-            return false;
-        }
-        for sym in &mut found {
-            for pt in &mut sym.pts {
+        let mut local = self.scanner.take_local_symbols();
+        for sym in found.iter_mut().chain(&mut local) {
+            let components = sym.components.iter_mut().flat_map(|c| &mut c.pts);
+            for pt in sym.pts.iter_mut().chain(components) {
                 mapping.apply(pt);
             }
+        }
+        self.local_symbols.extend(local);
+        if found.is_empty() {
+            return false;
         }
         merge_symbols(symbols, found);
         true
@@ -550,6 +565,61 @@ impl Scanner {
     }
 }
 
+/// Adds a symbol read with a local mask, unless the same code was also read
+/// without one. A structured-append group takes the place of its fragments.
+fn add_local_symbol(symbols: &mut Vec<Symbol>, local: Symbol) {
+    if !symbols.iter().any(|s| is_same_or_fragment(&local, s)) {
+        symbols.retain(|s| !is_same_or_fragment(s, &local));
+        symbols.push(local);
+    }
+}
+
+/// The symbol and its components. Only the components of a structured-append
+/// group have positions.
+fn parts(symbol: &Symbol) -> impl Iterator<Item = &Symbol> {
+    std::iter::once(symbol).chain(&symbol.components)
+}
+
+/// Whether two symbols are the same QR code, or the first is the same
+/// structured-append group as the second with no more of its codes read.
+fn is_same_or_fragment(a: &Symbol, b: &Symbol) -> bool {
+    let is_qr = |s: &Symbol| matches!(s.symbol_type(), SymbolType::QrCode | SymbolType::Partial);
+    let holds_middle = |code: &Symbol, bounds: Bounds| {
+        let x = i64::from(bounds.x) + i64::from(bounds.width / 2);
+        let y = i64::from(bounds.y) + i64::from(bounds.height / 2);
+        outline_contains(code, x, y)
+    };
+    // Each holds the middle of the other, unlike a code inside a larger one.
+    let same_place = |(a, b): (&Symbol, &Symbol)| match (a.bounds(), b.bounds()) {
+        (Some(at), Some(bt)) => holds_middle(b, at) && holds_middle(a, bt),
+        (a, _) => a.is_none(),
+    };
+    is_qr(a)
+        && is_qr(b)
+        && a.components.len() == b.components.len()
+        && (a.data == b.data || !a.components.is_empty())
+        && parts(a).zip(parts(b)).all(same_place)
+}
+
+/// Whether the middle of a finder region is inside a symbol or one of its
+/// components.
+fn covers_middle(symbol: &Symbol, region: &FinderRegion) -> bool {
+    let x = i64::from(region.x + region.width / 2);
+    let y = i64::from(region.y + region.height / 2);
+    parts(symbol).any(|s| outline_contains(s, x, y))
+}
+
+/// Whether a point is inside the four corners of a QR code.
+fn outline_contains(code: &Symbol, x: i64, y: i64) -> bool {
+    // The corners are in order around the code.
+    let next = code.pts.iter().cycle().skip(1);
+    let turns = code.pts.iter().zip(next).map(|(a, b)| {
+        let (ax, ay) = (i64::from(a.x), i64::from(a.y));
+        (i64::from(b.x) - ax) * (y - ay) - (i64::from(b.y) - ay) * (x - ax)
+    });
+    !code.pts.is_empty() && (turns.clone().all(|t| t >= 0) || turns.clone().all(|t| t <= 0))
+}
+
 /// Whether a finder region and a symbol's bounding box share any area.
 fn intersects(region: &FinderRegion, bounds: &Bounds) -> bool {
     let (rx0, ry0) = (region.x as i64, region.y as i64);
@@ -646,6 +716,214 @@ mod tests {
         let retry_res = retry.scan(&mut Image::from_gray(&raw, w, h).unwrap());
         assert_eq!(retry_res.symbols().len(), 1);
         assert_eq!(retry_res.symbols()[0].data, b"hello world 123");
+    }
+
+    /// A page with a small code on a light grey card at (700, 200).
+    #[cfg(feature = "qrcode")]
+    fn page_with_small_code(page: u8, payload: &[u8]) -> image::GrayImage {
+        let card = qrcode::QrCode::new(payload)
+            .unwrap()
+            .render::<image::Luma<u8>>()
+            .module_dimensions(3, 3)
+            .dark_color(image::Luma([25]))
+            .light_color(image::Luma([212]))
+            .build();
+        let mut image = image::GrayImage::from_pixel(1920, 1080, image::Luma([page]));
+        image::imageops::replace(&mut image, &card, 700, 200);
+        image
+    }
+
+    #[cfg(feature = "qrcode")]
+    #[test]
+    fn plain_scan_reads_a_small_code_on_a_dark_or_white_page() {
+        for page in [12, 120, 235] {
+            let image = page_with_small_code(page, b"https://example.com/page");
+            let mut scanner =
+                Scanner::with_config(DecoderConfig::new().enable(crate::config::QrCode));
+            let result = scanner.scan(&mut Image::from_gray(image.as_raw(), 1920, 1080).unwrap());
+            assert_eq!(result.symbols().len(), 1, "page of {page}");
+            assert_eq!(result.symbols()[0].data, b"https://example.com/page");
+            assert!(result.finder_regions().is_empty(), "page of {page}");
+        }
+    }
+
+    #[cfg(feature = "qrcode")]
+    #[test]
+    fn region_retries_follow_a_code_read_with_a_local_mask() {
+        let mut image = page_with_small_code(235, b"https://example.com/page");
+        let tiny = qrcode::QrCode::new(b"hello world 123")
+            .unwrap()
+            .render::<image::Luma<u8>>()
+            .module_dimensions(4, 4)
+            .build();
+        let tiny = image::imageops::resize(&tiny, 48, 48, image::imageops::FilterType::Triangle);
+        image::imageops::replace(&mut image, &tiny, 1200, 700);
+        let mut image = Image::from_gray(image.as_raw(), 1920, 1080).unwrap();
+
+        let plain = Scanner::with_config(DecoderConfig::new().enable(crate::config::QrCode))
+            .scan(&mut image);
+        assert_eq!(plain.symbols().len(), 1);
+        assert_eq!(plain.finder_regions().len(), 1);
+
+        let mut data: Vec<_> = retry_scanner()
+            .scan(&mut image)
+            .into_iter()
+            .map(|symbol| symbol.data)
+            .collect();
+        data.sort();
+        assert_eq!(data, [&b"hello world 123"[..], b"https://example.com/page"]);
+    }
+
+    #[cfg(feature = "qrcode")]
+    #[test]
+    fn inverted_image_is_tried_after_a_code_read_with_a_local_mask() {
+        let mut image = page_with_small_code(235, b"https://example.com/page");
+        let mut inverted = qrcode::QrCode::new(b"inverted")
+            .unwrap()
+            .render::<image::Luma<u8>>()
+            .module_dimensions(6, 6)
+            .build();
+        image::imageops::invert(&mut inverted);
+        image::imageops::replace(&mut image, &inverted, 1200, 600);
+
+        let config = DecoderConfig::new()
+            .enable(crate::config::QrCode)
+            .test_inverted(true);
+        let mut data: Vec<_> = Scanner::with_config(config)
+            .scan(&mut Image::from_gray(image.as_raw(), 1920, 1080).unwrap())
+            .into_iter()
+            .map(|symbol| symbol.data)
+            .collect();
+        data.sort();
+        assert_eq!(data, [&b"https://example.com/page"[..], b"inverted"]);
+    }
+
+    #[cfg(feature = "qrcode")]
+    #[test]
+    fn downscaling_goes_on_after_a_code_read_with_a_local_mask() {
+        const SIDE: u32 = 2400;
+        let render = |payload: &[u8], module, dark, light| {
+            qrcode::QrCode::new(payload)
+                .unwrap()
+                .render::<image::Luma<u8>>()
+                .module_dimensions(module, module)
+                .dark_color(image::Luma([dark]))
+                .light_color(image::Luma([light]))
+                .build()
+        };
+        // Halving the image leaves a stripe that hides this code's finders.
+        let mut striped = render(b"striped", 32, 30, 235);
+        for (_, y, pixel) in striped.enumerate_pixels_mut() {
+            let (base, gain) = if y % 8 < 4 { (0.0, 0.45) } else { (110.0, 0.6) };
+            pixel[0] = (base + gain * f32::from(pixel[0])) as u8;
+        }
+        let small = render(b"small", 7, 25, 212);
+        let mut page = image::GrayImage::from_pixel(SIDE, SIDE, image::Luma([235]));
+        image::imageops::replace(&mut page, &striped, 100, 100);
+        image::imageops::replace(&mut page, &small, 1800, 1800);
+        let image = Image::from_gray(page.as_raw(), SIDE, SIDE).unwrap();
+
+        let mut scanner = Scanner::with_config(DecoderConfig::new().enable(crate::config::QrCode));
+        let mut symbols = Vec::new();
+        scanner.retry_downscaled(&image, &mut symbols);
+        assert_eq!(scanner.rescanned.len(), 2);
+        assert!(symbols.iter().any(|symbol| symbol.data == b"striped"));
+        assert_eq!(scanner.local_symbols[0].data, b"small");
+    }
+
+    #[cfg(feature = "qrcode")]
+    #[test]
+    fn smoothing_is_tried_after_a_code_read_with_a_local_mask() {
+        let image = page_with_small_code(235, b"https://example.com/page");
+        let config = DecoderConfig::new()
+            .enable(crate::config::QrCode)
+            .retry_smoothed(true);
+        let mut scanner = Scanner::with_config(config);
+        let result = scanner.scan(&mut Image::from_gray(image.as_raw(), 1920, 1080).unwrap());
+        assert_eq!(result.symbols().len(), 1);
+        assert!(result.finder_regions().is_empty());
+        assert_eq!(scanner.rescanned, [1920 * 1080]);
+    }
+
+    fn symbol(symbol_type: SymbolType, data: &[u8], corners: &[(i32, i32)]) -> Symbol {
+        let mut symbol = Symbol::new(symbol_type);
+        symbol.data = data.to_vec();
+        for &(x, y) in corners {
+            symbol.add_point(x, y);
+        }
+        symbol
+    }
+
+    #[test]
+    fn local_symbols_add_only_new_codes() {
+        let square = |x| [(x, 0), (x, 20), (x + 20, 20), (x + 20, 0)];
+        let code = |x| symbol(SymbolType::QrCode, b"code", &square(x));
+        let mut symbols = vec![code(0)];
+        add_local_symbol(&mut symbols, code(2));
+        assert_eq!(symbols.len(), 1);
+        add_local_symbol(&mut symbols, code(100));
+        assert_eq!(symbols.len(), 2);
+
+        // The bounding boxes of these overlap, but not the codes.
+        let diamond = |x, y| {
+            let corners = [
+                (x + 50, y),
+                (x, y + 50),
+                (x + 50, y + 100),
+                (x + 100, y + 50),
+            ];
+            symbol(SymbolType::QrCode, b"code", &corners)
+        };
+        let mut symbols = vec![diamond(0, 0)];
+        add_local_symbol(&mut symbols, diamond(60, 60));
+        assert_eq!(symbols.len(), 2);
+
+        let inner = [(5, 5), (5, 9), (9, 9), (9, 5)];
+        let mut symbols = vec![symbol(SymbolType::QrCode, b"code", &inner)];
+        add_local_symbol(&mut symbols, code(0));
+        assert_eq!(symbols.len(), 2);
+        let mut symbols = vec![code(0)];
+        add_local_symbol(&mut symbols, symbol(SymbolType::QrCode, b"code", &inner));
+        assert_eq!(symbols.len(), 2);
+
+        let group = |symbol_type, data, xs: [Option<i32>; 2]| {
+            let mut group = symbol(symbol_type, data, &[]);
+            group.components = xs
+                .map(|x| match x {
+                    Some(x) => symbol(SymbolType::QrCode, b"", &square(x)),
+                    None => symbol(SymbolType::Partial, b"", &[]),
+                })
+                .to_vec();
+            group
+        };
+        let fragment = |x| group(SymbolType::Partial, b"a", [Some(x), None]);
+        let whole = |x| group(SymbolType::QrCode, b"ab", [Some(x), Some(x + 100)]);
+        let mut symbols = vec![fragment(200)];
+        // A retry can shift the corners a little.
+        add_local_symbol(&mut symbols, whole(201));
+        assert_eq!(symbols.len(), 1);
+        assert_eq!(symbols[0].data, b"ab");
+        add_local_symbol(&mut symbols, fragment(202));
+        assert_eq!(symbols.len(), 1);
+        add_local_symbol(&mut symbols, whole(500));
+        assert_eq!(symbols.len(), 2);
+    }
+
+    #[test]
+    fn region_beside_a_rotated_code_is_not_covered() {
+        let diamond = symbol(
+            SymbolType::QrCode,
+            b"",
+            &[(50, 0), (0, 50), (50, 100), (100, 50)],
+        );
+        let region = |x, y| FinderRegion {
+            x,
+            y,
+            width: 10,
+            height: 10,
+        };
+        assert!(covers_middle(&diamond, &region(45, 45)));
+        assert!(!covers_middle(&diamond, &region(5, 5)));
     }
 
     #[cfg(feature = "qrcode")]

@@ -885,6 +885,15 @@ impl ImageScanner {
         (symbols, finder_regions)
     }
 
+    /// Takes the symbols of the scans since the last call that read a QR code
+    /// with a local mask. Those scans returned only what they read without.
+    pub(crate) fn take_local_symbols(&mut self) -> Vec<Symbol> {
+        #[cfg(feature = "qrcode")]
+        return std::mem::take(&mut self.qr.local_symbols);
+        #[cfg(not(feature = "qrcode"))]
+        Vec::new()
+    }
+
     /// Like `scan_image`, but looks only for 2D codes.
     pub(crate) fn scan_image_2d(&mut self, img: &mut ImageData) -> (Vec<Symbol>, Vec<BBox>) {
         self.decode_linear = false;
