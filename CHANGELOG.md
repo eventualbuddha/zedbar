@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.9.0](https://github.com/eventualbuddha/zedbar/compare/v0.8.4...v0.9.0) (2026-12-28)
+
+
+### Features
+
+* **qrcode:** read noisy and dark QR codes from module averages ([#115](https://github.com/eventualbuddha/zedbar/issues/115)) ([216797f](https://github.com/eventualbuddha/zedbar/commit/216797f2b9f95b9f5595c0cecc4d2adea13fc9b9))
+* **qrcode:** read QR-only images faster with `QrScanMode::FastFirst` ([0e07908](https://github.com/eventualbuddha/zedbar/commit/0e079087006ad7c0fa9eb4d2cfdcd4d2cb2ea055))
+
+
+### Bug Fixes
+
+* **qrcode:** read QR codes seen at an angle ([6ccaed9](https://github.com/eventualbuddha/zedbar/commit/6ccaed943e4e0d47883f455405800645563ee57b))
+
 ## [0.8.4](https://github.com/eventualbuddha/zedbar/compare/v0.8.3...v0.8.4) (2026-12-28)
 
 
