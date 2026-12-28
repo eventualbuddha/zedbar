@@ -12,10 +12,7 @@
 //! Original C code copyright (C) 2008-2009 Timothy B. Terriberry (tterribe@xiph.org)
 //! Licensed under LGPL 3.0 or later
 
-use std::{
-    cmp::{max, min},
-    ops::Range,
-};
+use std::{cmp::min, ops::Range};
 
 /// Binarizes a grayscale image using adaptive thresholding
 ///
@@ -33,11 +30,6 @@ use std::{
 /// A binary mask where 0xFF represents foreground (black) and 0x00 represents background (white).
 /// Returns an empty vector if width or height is <= 0.
 pub fn binarize(img: &[u8], width: usize, height: usize, window_shift: u32) -> Vec<u8> {
-    // Handle empty images
-    if width == 0 || height == 0 {
-        return Vec::new();
-    }
-
     let (logwindw, logwindh) = window_logs(width, height, window_shift);
     binarize_with_window(img, width, height, logwindw, logwindh)
 }
@@ -51,66 +43,58 @@ pub(crate) fn binarize_with_window(
     logwindw: u32,
     logwindh: u32,
 ) -> Vec<u8> {
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
     let mut mask = vec![0u8; width * height];
 
-    let windw = 1 << logwindw;
-    let windh = 1 << logwindh;
+    let (halfw, halfh) = (1usize << (logwindw - 1), 1usize << (logwindh - 1));
+    let shift = logwindw + logwindh;
+    let row = |y: usize| &img[min(y, height - 1) * width..][..width];
 
-    // Column sums for efficient window sum calculation
-    let mut col_sums = vec![0u32; width];
-
-    // Initialize sums down each column
-    for x in 0..width {
-        let g = img[x] as u32;
-        col_sums[x] = (g << (logwindh - 1)) + g;
-    }
-
-    // Add initial rows to column sums
-    for y in 1..(windh >> 1) {
-        let y1offs = min(y, height - 1) * width;
-        for x in 0..width {
-            let g = img[y1offs + x] as u32;
-            col_sums[x] += g;
+    // The sum of each column over the rows of the window. At the borders, the
+    // window repeats the edge pixels. 256 rows of 255 still fit in a `u16`.
+    let mut col_sums = vec![0u16; width];
+    for y in 0..2 * halfh {
+        for (sum, &g) in col_sums.iter_mut().zip(row(y.saturating_sub(halfh))) {
+            *sum += u16::from(g);
         }
     }
 
-    // Process each row
-    for y in 0..height {
-        // Initialize the sum over the window for this row
-        let mut m = (col_sums[0] << (logwindw - 1)) + col_sums[0];
-        for x in 1..(windw >> 1) {
-            let x1 = min(x, width - 1);
-            m += col_sums[x1];
-        }
+    // `prefix[i]` is the sum of the first `i` columns, counting from half a
+    // window left of the image. It may wrap, but the difference between two a
+    // window apart is still right.
+    let mut prefix = vec![0i32; width + 2 * halfw + 1];
+    for (y, mask_row) in mask.chunks_exact_mut(width).enumerate() {
+        let mut total = 0i32;
+        let mut add = |prefix: &mut i32, sum: u16| {
+            total = total.wrapping_add(i32::from(sum));
+            *prefix = total;
+        };
+        let (left, rest) = prefix[1..].split_at_mut(halfw);
+        let (middle, right) = rest.split_at_mut(width);
+        left.iter_mut().for_each(|p| add(p, col_sums[0]));
+        middle
+            .iter_mut()
+            .zip(&col_sums)
+            .for_each(|(p, &c)| add(p, c));
+        right.iter_mut().for_each(|p| add(p, col_sums[width - 1]));
 
-        // Process each pixel in the row
-        for x in 0..width {
-            // Perform the test against the threshold T = (m/n) - D,
-            // where n = windw * windh and D = 3
-            let g = img[y * width + x] as u32;
-            mask[y * width + x] = if ((g + 3) << (logwindw + logwindh)) < m {
+        // The threshold is T = (m/n) - D, where m is the sum and n the number
+        // of the pixels in the window, and D = 3.
+        let ends = prefix.iter().zip(&prefix[2 * halfw..]);
+        for ((out, &g), (&start, &end)) in mask_row.iter_mut().zip(row(y)).zip(ends) {
+            let m = end.wrapping_sub(start);
+            *out = if ((i32::from(g) + 3) << shift) < m {
                 0xFF
             } else {
                 0x00
             };
-
-            // Update the window sum
-            if x + 1 < width {
-                let x0 = max(0, x as i32 - (windw as i32 >> 1)) as usize;
-                let x1 = min(x + (windw >> 1), width - 1);
-                m += col_sums[x1];
-                m -= col_sums[x0];
-            }
         }
 
-        // Update the column sums for next row
-        if y + 1 < height {
-            let y0offs = max(0, y as i32 - (windh as i32 >> 1)) as usize * width;
-            let y1offs = min(y + (windh >> 1), height - 1) * width;
-            for x in 0..width {
-                col_sums[x] -= img[y0offs + x] as u32;
-                col_sums[x] += img[y1offs + x] as u32;
-            }
+        let (old, new) = (row(y.saturating_sub(halfh)), row(y + halfh));
+        for ((sum, &old), &new) in col_sums.iter_mut().zip(old).zip(new) {
+            *sum = *sum - u16::from(old) + u16::from(new);
         }
     }
 
@@ -231,6 +215,50 @@ mod tests {
         let img = vec![0, 255, 255, 0]; // 2x2 checkerboard
         let mask = binarize(&img, 2, 2, 0);
         assert_eq!(mask.len(), 4);
+    }
+
+    #[test]
+    fn test_binarize_compares_with_mean_of_window() {
+        for (width, height) in [(1, 1), (1, 40), (40, 1), (7, 5), (16, 17), (70, 33)] {
+            let img: Vec<u8> = (0..width * height)
+                .map(|i| (i * 7919 % 256) as u8)
+                .collect();
+            for (logwindw, logwindh) in [(4, 4), (5, 4), (4, 6)] {
+                let (halfw, halfh) = (1usize << (logwindw - 1), 1usize << (logwindh - 1));
+                let mask = binarize_with_window(&img, width, height, logwindw, logwindh);
+                for (i, &out) in mask.iter().enumerate() {
+                    let near = |at: usize, half: usize, side: usize| {
+                        (at..at + 2 * half).map(move |p| p.saturating_sub(half).min(side - 1))
+                    };
+                    let sum: u32 = near(i / width, halfh, height)
+                        .flat_map(|y| near(i % width, halfw, width).map(move |x| y * width + x))
+                        .map(|at| u32::from(img[at]))
+                        .sum();
+                    let dark = (u32::from(img[i]) + 3) << (logwindw + logwindh) < sum;
+                    assert_eq!(
+                        out,
+                        if dark { 0xFF } else { 0 },
+                        "{width}x{height}, pixel {i}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_binarize_sums_do_not_overflow() {
+        // Wide enough for the sum of its columns to wrap.
+        let (width, height) = (40_000, 2);
+        let mut img = vec![255; width * height];
+        let dark = [0, 32_895, width - 1, 2 * width - 1];
+        for i in dark {
+            img[i] = 0;
+        }
+        let mask = binarize_with_window(&img, width, height, 8, 8);
+        for (i, &out) in mask.iter().enumerate() {
+            let expected = if dark.contains(&i) { 0xFF } else { 0 };
+            assert_eq!(out, expected, "pixel {i}");
+        }
     }
 
     #[test]

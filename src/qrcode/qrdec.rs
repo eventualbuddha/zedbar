@@ -4750,8 +4750,9 @@ impl MaskEdges {
         axis: usize,
         ends_dark: bool,
     ) -> Option<QrFinderLine> {
-        self.0.rotate_left(1);
-        self.0[5] = (at as i32) << QR_FINDER_SUBPREC;
+        // Unlike `rotate_left`, this needs no function call.
+        let [_, a, b, c, d, e] = self.0;
+        self.0 = [a, b, c, d, e, (at as i32) << QR_FINDER_SUBPREC];
         if !ends_dark {
             return None;
         }
