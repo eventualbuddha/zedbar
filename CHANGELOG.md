@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.9.1](https://github.com/eventualbuddha/zedbar/compare/v0.9.0...v0.9.1) (2026-12-28)
+
+
+### Performance Improvements
+
+* **qrcode:** binarize images more than three times as fast ([122f08a](https://github.com/eventualbuddha/zedbar/commit/122f08a78191fda9c31a23ae8ccde7507898224a))
+
 ## [0.9.0](https://github.com/eventualbuddha/zedbar/compare/v0.8.4...v0.9.0) (2026-12-28)
 
 
