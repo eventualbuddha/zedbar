@@ -5599,6 +5599,7 @@ impl QrReader {
         let mut qrlist = qr_code_data_list::default();
         // A smaller budget, since an image that needs more is scanned again.
         let search = self.search_lines(lines.clone(), &mut qrlist, &&mask, img, 4, false);
+        self.misreads.clear();
         let unread_inside =
             std::mem::take(&mut self.unread_searches)
                 .iter()
@@ -5919,7 +5920,7 @@ impl QrReader {
     }
 
     /// Decode codes from the scan lines' finder lines, and if any finders are
-    /// left, again with those found in the mask added. Returns the outcome of
+    /// left or `mask_lines` are given, again with those found in the mask added. Returns the outcome of
     /// the first search.
     fn search_with_mask(
         &mut self,
@@ -5937,8 +5938,9 @@ impl QrReader {
         let first = self.search_lines(lines.clone(), qrlist, mask, img, 1, in_patches);
 
         // Noise in a photo adds edges that hide most of a finder's lines, but
-        // leaves its mask intact.
-        if first.finders_left {
+        // leaves its mask intact. Lines already found in the mask may belong to
+        // a code that the scan lines do not show.
+        if first.finders_left || mask_lines.is_some() {
             let mut lines = lines.clone();
             let found = mask_lines.unwrap_or_else(|| finder_lines_in_mask(mask, width, height));
             for (axis, (lines, found)) in lines.iter_mut().zip(found).enumerate() {
@@ -8945,6 +8947,25 @@ mod tests {
             qr_hom_project_alignment_to_corner(&[ul, ur, dl], &align, dim),
             Ok(expected_dr)
         );
+    }
+
+    #[test]
+    fn a_fast_search_leaves_no_misreads() {
+        let code = qrcode::QrCode::new("mirrored").unwrap();
+        let modules = code.width();
+        let side = (modules + 8) * 6;
+        let mut page = vec![235; side * side];
+        for (i, pixel) in page.iter_mut().enumerate() {
+            // Swapping the axes mirrors the code.
+            let [u, v] = [i / side, i % side].map(|p| (p / 6).wrapping_sub(4));
+            if u < modules && v < modules && code[(u, v)] == qrcode::Color::Dark {
+                *pixel = 25;
+            }
+        }
+        let mut reader = QrReader::default();
+        let symbols = reader.decode_quickly(&image_data(&page, side, side));
+        assert_eq!(symbols.map(|s| s.len()).ok(), Some(1));
+        assert!(reader.misreads.is_empty());
     }
 
     #[test]

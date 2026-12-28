@@ -114,16 +114,34 @@ fn noisy_code(payload: &str) -> GrayImage {
             pixel[0] ^= 0xFF;
         }
     }
-    assert!(scan(without_lines().qr_scan_mode(QrScanMode::FastFirst), &noisy).is_empty());
     noisy
 }
 
 #[test]
 fn a_leftover_finder_brings_on_the_full_scan() {
+    const MODULE: u32 = 3;
+    let mut shaded = code("shaded", MODULE, 235);
+    let side = shaded.width();
+    for (x, y, pixel) in shaded.enumerate_pixels_mut() {
+        // Too dark around two of the finders for a mask of the page to show them.
+        let [near, far] = [x.min(y), x.max(y)];
+        if near < 12 * MODULE && far >= side - 12 * MODULE && pixel[0] == 235 {
+            pixel[0] = 205;
+        }
+    }
+    let mut page = GrayImage::from_pixel(1920, 1080, Luma([235]));
+    imageops::replace(&mut page, &shaded, 700, 200);
+    imageops::replace(&mut page, &code("clear", 6, 235), 100, 100);
+    let fast = DecoderConfig::new().qr_scan_mode(QrScanMode::FastFirst);
+    assert_eq!(scan(fast, &page), ["clear", "shaded"]);
+}
+
+#[test]
+fn the_full_scan_keeps_what_the_fast_search_read() {
     let mut page = GrayImage::from_pixel(1000, 500, Luma([235]));
     imageops::replace(&mut page, &noisy_code("noisy"), 100, 100);
     imageops::replace(&mut page, &code("clear", 6, 235), 600, 100);
-    let fast = DecoderConfig::new().qr_scan_mode(QrScanMode::FastFirst);
+    let fast = without_lines().qr_scan_mode(QrScanMode::FastFirst);
     assert_eq!(scan(fast, &page), ["clear", "noisy"]);
 }
 
