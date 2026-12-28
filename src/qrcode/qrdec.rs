@@ -10,6 +10,7 @@ use std::{
     cell::LazyCell,
     collections::{HashSet, VecDeque},
     mem::swap,
+    ops::Range,
 };
 
 use crate::decoder::BBox;
@@ -4543,6 +4544,44 @@ impl Default for QrReader {
     }
 }
 
+/// The size of a module of the code with these finder centers, in subpixels.
+fn triplet_module(centers: [&qr_finder_center; 3]) -> i64 {
+    centers.iter().map(|c| i64::from(c.core)).sum::<i64>() / 9
+}
+
+/// The columns and rows of the image that hold the code with these finder
+/// centers: the centers and the three points that complete a parallelogram
+/// with them, plus half a finder and the quiet zone.
+fn triplet_spans(
+    centers: [&qr_finder_center; 3],
+    width: usize,
+    height: usize,
+) -> (Range<usize>, Range<usize>) {
+    let margin = 8 * triplet_module(centers);
+    let span = |axis: usize, len: usize| {
+        let [a, b, c] = centers.map(|center| i64::from(center.pos[axis]));
+        let ends = [a, b, c, a + b - c, a + c - b, b + c - a];
+        let pixel = |v: i64| (v >> QR_FINDER_SUBPREC).clamp(0, len as i64) as usize;
+        let low = pixel(ends.into_iter().min().unwrap_or(0) - margin);
+        let high = pixel(ends.into_iter().max().unwrap_or(0) + margin);
+        low..high
+    };
+    (span(0, width), span(1, height))
+}
+
+/// Whether the corner of a code without a finder is within two modules of
+/// where `triplet_spans` expects it. Its margin beyond the code is wider.
+fn is_nearly_parallelogram(code: &qr_code_data) -> bool {
+    let [ul, ur, dl, dr] = code.bbox.map(|p| p.map(i64::from));
+    let modules = 17 + 4 * i64::from(code.version);
+    let side = (0..2).map(|i| (ur[i] - ul[i]).abs()).max().unwrap_or(0);
+    (0..2).all(|i| (ur[i] + dl[i] - ul[i] - dr[i]).abs() * modules <= 2 * side)
+}
+
+/// Patches of the mask are worth making in place of the whole of it if they
+/// read no more than one pixel in this many of the image's.
+const PATCHES_SHARE: usize = 2;
+
 /// Local masks may cover at most one pixel in this many of the image's.
 const LOCAL_MASK_SHARE: usize = 2;
 
@@ -4891,7 +4930,7 @@ impl QrReader {
     pub(crate) fn try_configuration(
         &mut self,
         qrdata: &mut qr_code_data,
-        img: &[u8],
+        img: Option<&[u8]>,
         _width: i32,
         _height: i32,
         centers: &mut [qr_finder_center],
@@ -5005,6 +5044,9 @@ impl QrReader {
             // If we made it this far, upgrade the affine homography to a full
             // homography
             unread = Unread::Mask;
+            let Some(img) = img else {
+                break;
+            };
             if qr_hom_fit(
                 &mut hom,
                 &mut ul,
@@ -5287,7 +5329,8 @@ impl QrReader {
     ) {
         let [i, j, k] = triplet;
         let mut qrdata = qr_code_data::default();
-        let attempt = self.try_configuration(&mut qrdata, img, width, height, _centers, triplet);
+        let attempt =
+            self.try_configuration(&mut qrdata, Some(img), width, height, _centers, triplet);
         if attempt == Err(Unread::Mask) {
             self.unread.push(triplet);
         }
@@ -5401,7 +5444,7 @@ impl QrReader {
         let mut qrlist = qr_code_data_list::default();
 
         let mask = LazyCell::new(|| binarize(&img.data, width, height, 0));
-        let first = self.search_with_mask(&lines, &mut qrlist, &mask, width, height);
+        let first = self.search_with_mask(&lines, &mut qrlist, &mask, img);
         let mut regions = first.fail_regions;
 
         // Uneven light across a code can need a smaller binarization window.
@@ -5415,7 +5458,7 @@ impl QrReader {
                 }
                 window = smaller;
                 let mask = LazyCell::new(|| binarize(&img.data, width, height, shift));
-                self.search_with_mask(&lines, &mut qrlist, &mask, width, height);
+                self.search_with_mask(&lines, &mut qrlist, &mask, img);
             }
         }
 
@@ -5435,6 +5478,96 @@ impl QrReader {
 
         debug_assert!(regions.len() <= MAX_FAIL_REGIONS);
         (symbols, regions)
+    }
+
+    /// Matches a few centers against only the parts of the mask around the
+    /// triplets that fit a code, which spares a large image most of its
+    /// binarization. Returns whether the patches were enough: every triplet
+    /// that fits a code was read or covered, no center is left over, and no
+    /// code may reach out of its patch. If not, nothing has changed and the
+    /// whole mask is needed.
+    fn match_centers_in_patches(
+        &mut self,
+        qrlist: &mut qr_code_data_list,
+        centers: &[qr_finder_center],
+        gray: &[u8],
+        width: usize,
+        height: usize,
+        triplet_fail_regions: &mut Vec<BBox>,
+    ) -> bool {
+        if centers.len() > MANY_CENTERS {
+            return false;
+        }
+        let window = window_logs(width, height, 0);
+        let mut centers = centers.to_vec();
+        let mut patches: Vec<(Range<usize>, Range<usize>)> = Vec::new();
+        for i in 0..centers.len() {
+            for j in i + 1..centers.len() {
+                for k in j + 1..centers.len() {
+                    let fits = is_near_right_isosceles(&centers[i], &centers[j], &centers[k])
+                        && self.try_configuration(
+                            &mut qr_code_data::default(),
+                            None,
+                            width as i32,
+                            height as i32,
+                            &mut centers,
+                            [i, j, k],
+                        ) == Err(Unread::Mask);
+                    if !fits {
+                        continue;
+                    }
+                    let (xs, ys) =
+                        triplet_spans([&centers[i], &centers[j], &centers[k]], width, height);
+                    // Triplets that share centers share most of a patch.
+                    let overlaps =
+                        |r: &Range<usize>, s: &Range<usize>| r.start < s.end && s.start < r.end;
+                    match patches
+                        .iter_mut()
+                        .find(|(pxs, pys)| overlaps(pxs, &xs) && overlaps(pys, &ys))
+                    {
+                        Some((pxs, pys)) => {
+                            *pxs = pxs.start.min(xs.start)..pxs.end.max(xs.end);
+                            *pys = pys.start.min(ys.start)..pys.end.max(ys.end);
+                        }
+                        None => patches.push((xs, ys)),
+                    }
+                }
+            }
+        }
+        // Binarizing a patch reads half a window more on each side.
+        let pixels: usize = patches
+            .iter()
+            .map(|(xs, ys)| (xs.len() + (1 << window.0)) * (ys.len() + (1 << window.1)))
+            .sum();
+        if patches.is_empty() || pixels > width * height / PATCHES_SHARE {
+            return false;
+        }
+
+        let mut mask = vec![0; width * height];
+        for (xs, ys) in patches {
+            binarize_region(gray, width, height, xs, ys, window, &mut mask);
+        }
+        let before = (
+            self.rng.clone(),
+            self.budget,
+            qrlist.qrdata.len(),
+            self.unread_searches.len(),
+        );
+        let (w, h) = (width as i32, height as i32);
+        self.match_centers(qrlist, &mut centers, 0, &mask, w, h, triplet_fail_regions);
+        let read = &qrlist.qrdata[before.2..];
+        if !read.is_empty()
+            && read.iter().all(is_nearly_parallelogram)
+            && self.unread_searches.len() == before.3
+            && centers.iter().all(|c| qrlist.covers(&c.pos))
+        {
+            return true;
+        }
+        (self.rng, self.budget) = (before.0, before.1);
+        qrlist.qrdata.truncate(before.2);
+        self.unread_searches.truncate(before.3);
+        triplet_fail_regions.clear();
+        false
     }
 
     /// Retries the unread triplets, smallest first, each against a mask of
@@ -5481,7 +5614,7 @@ impl QrReader {
             if centers.iter().any(|center| qrlist.covers(&center.pos)) {
                 continue;
             }
-            let module = centers.iter().map(|c| i64::from(c.core)).sum::<i64>() / 9;
+            let module = triplet_module(centers);
             let log = ((4 * module) >> QR_FINDER_SUBPREC).max(16).cast_unsigned();
             let log = log.next_power_of_two().ilog2();
             let window = (log.min(image_window.0), log.min(image_window.1));
@@ -5489,20 +5622,7 @@ impl QrReader {
                 continue;
             }
 
-            // The code lies within the centers and the three points that
-            // complete a parallelogram with them, plus half a finder and the
-            // quiet zone.
-            let [a, b, c] = centers.map(|center| center.pos);
-            let margin = 8 * module;
-            let span = |axis: usize, len: usize| {
-                let [a, b, c] = [a, b, c].map(|p| i64::from(p[axis]));
-                let ends = [a, b, c, a + b - c, a + c - b, b + c - a];
-                let pixel = |v: i64| (v >> QR_FINDER_SUBPREC).clamp(0, len as i64) as usize;
-                let low = pixel(ends.into_iter().min().unwrap_or(0) - margin);
-                let high = pixel(ends.into_iter().max().unwrap_or(0) + margin);
-                low..high
-            };
-            let (xs, ys) = (span(0, width), span(1, height));
+            let (xs, ys) = triplet_spans(centers, width, height);
             // Binarizing a region reads half a window more on each side.
             let pixels = (xs.len() + (1 << window.0)) * (ys.len() + (1 << window.1));
             if xs.is_empty() || ys.is_empty() || pixels > pixels_left {
@@ -5520,7 +5640,7 @@ impl QrReader {
             let mut qrdata = qr_code_data::default();
             let (w, h) = (width as i32, height as i32);
             let centers = &mut searches[search].0;
-            let attempt = self.try_configuration(&mut qrdata, &mask, w, h, centers, triplet);
+            let attempt = self.try_configuration(&mut qrdata, Some(&mask), w, h, centers, triplet);
             for y in rows {
                 mask[y * width..][columns.clone()].fill(0);
             }
@@ -5552,12 +5672,12 @@ impl QrReader {
         lines: &[Vec<QrFinderLine>; 2],
         qrlist: &mut qr_code_data_list,
         mask: &LazyCell<Vec<u8>, impl FnOnce() -> Vec<u8>>,
-        width: usize,
-        height: usize,
+        img: &ImageData,
     ) -> LineSearch {
+        let (width, height) = (img.width as usize, img.height as usize);
         // Retries use only the first search's regions. Those found with the
         // mask add few codes for the time they take.
-        let first = self.search_lines(lines.clone(), qrlist, mask, width, height, 1);
+        let first = self.search_lines(lines.clone(), qrlist, mask, img, 1);
 
         // Noise in a photo adds edges that hide most of a finder's lines, but
         // leaves its mask intact.
@@ -5574,7 +5694,7 @@ impl QrReader {
             }
             lines[0].sort_by_key(|l| (l.pos[1], l.pos[0]));
             // Clutter that used up one budget is unlikely to reward another.
-            self.search_lines(lines, qrlist, mask, width, height, 4);
+            self.search_lines(lines, qrlist, mask, img, 4);
         }
         first
     }
@@ -5587,10 +5707,10 @@ impl QrReader {
         lines: [Vec<QrFinderLine>; 2],
         qrlist: &mut qr_code_data_list,
         mask: &LazyCell<Vec<u8>, impl FnOnce() -> Vec<u8>>,
-        width: usize,
-        height: usize,
+        img: &ImageData,
         budget_divisor: u64,
     ) -> LineSearch {
+        let (width, height) = (img.width as usize, img.height as usize);
         let raw_bbox = Self::raw_finder_line_bbox(&lines);
         let too_few_lines = lines.iter().any(|l| l.len() < 9);
         // Linear barcodes have such lines too, but only along one axis. A crop
@@ -5644,7 +5764,17 @@ impl QrReader {
         let found_before = qrlist.qrdata.len();
         let mut triplet_fail_regions: Vec<BBox> = Vec::new();
 
-        if centers.len() >= 3 {
+        let whole_image = self.region_budget.is_none() && budget_divisor == 1;
+        let in_patches = whole_image
+            && self.match_centers_in_patches(
+                qrlist,
+                &centers,
+                &img.data,
+                width,
+                height,
+                &mut triplet_fail_regions,
+            );
+        if centers.len() >= 3 && !in_patches {
             self.match_centers(
                 qrlist,
                 &mut centers,
@@ -7771,6 +7901,104 @@ mod tests {
         let attempts = reader.total_spent / SearchBudget::ATTEMPT;
         // The codes alone would leave room for 22.
         assert_eq!(attempts, 18);
+    }
+
+    #[test]
+    fn patches_of_the_mask_do_unless_a_center_is_left_over() {
+        const SIZE: usize = 1000;
+        let (gray, width, _, dim) = rendered(b"patches", 2, qrcode::EcLevel::M, NOISE_MODULE);
+        let mut page = vec![255; SIZE * SIZE];
+        for (row, line) in gray.chunks(width as usize).zip(page.chunks_mut(SIZE)) {
+            line[..row.len()].copy_from_slice(row);
+        }
+        let near = 15 * NOISE_MODULE / 2;
+        let far = near + (dim - 7) * NOISE_MODULE;
+        let mut centers = [[near, near], [far, near], [near, far]]
+            .map(noise_center)
+            .to_vec();
+
+        let mut reader = QrReader::default();
+        let mut qrlist = qr_code_data_list::default();
+        let mut regions = Vec::new();
+        assert!(reader.match_centers_in_patches(
+            &mut qrlist,
+            &centers,
+            &page,
+            SIZE,
+            SIZE,
+            &mut regions
+        ));
+        assert_eq!(qrlist.qrdata.len(), 1);
+
+        centers.push(noise_center([800, 800]));
+        let mut reader = QrReader::default();
+        let mut qrlist = qr_code_data_list::default();
+        let (rng, budget) = (reader.rng.clone(), reader.budget.0);
+        assert!(!reader.match_centers_in_patches(
+            &mut qrlist,
+            &centers,
+            &page,
+            SIZE,
+            SIZE,
+            &mut regions
+        ));
+        assert!(qrlist.qrdata.is_empty() && regions.is_empty());
+        assert!(reader.rng == rng && reader.budget.0 == budget);
+        assert!(reader.unread_searches.is_empty());
+    }
+
+    /// Draws a code seen at an angle: its corners are at `(at, at)`, at `side`
+    /// to the right and below, and at `stretch * side` along the diagonal.
+    fn draw_tilted(page: &mut [u8], width: usize, at: f64, side: f64, stretch: f64, code: &[bool]) {
+        let modules = code.len().isqrt() as i64;
+        let tilt = (1.0 - stretch) / (2.0 * stretch - 1.0);
+        for (i, pixel) in page.iter_mut().enumerate() {
+            let [x, y] = [i % width, i / width].map(|p| (p as f64 + 0.5 - at) / side);
+            let scale = 1.0 + tilt - tilt * (x + y);
+            let [u, v] = [x, y].map(|p| (p / scale * modules as f64).floor() as i64);
+            let near = |m: i64, margin: i64| (-margin..modules + margin).contains(&m);
+            if scale > 0.0 && near(u, 4) && near(v, 4) {
+                let dark = near(u, 0) && near(v, 0) && code[(v * modules + u) as usize];
+                *pixel = if dark { 20 } else { 235 };
+            }
+        }
+    }
+
+    #[test]
+    fn whole_mask_is_used_if_a_tilted_code_leaves_its_patch() {
+        const SIZE: usize = 2000;
+        let code = |payload: &[u8], version, ec| -> Vec<bool> {
+            qrcode::QrCode::with_version(payload, qrcode::Version::Normal(version), ec)
+                .unwrap()
+                .to_colors()
+                .into_iter()
+                .map(|color| color == qrcode::Color::Dark)
+                .collect()
+        };
+        let mut page = vec![180; SIZE * SIZE];
+        let outer = code(b"outer", 15, qrcode::EcLevel::H);
+        draw_tilted(&mut page, SIZE, 200.0, 600.0, 1.4, &outer);
+        let inner = code(b"inner", 8, qrcode::EcLevel::L);
+        draw_tilted(&mut page, SIZE, 780.0, 180.0, 1.5, &inner);
+
+        let mut image = crate::Image::from_gray(&page, SIZE as u32, SIZE as u32).unwrap();
+        let config = crate::DecoderConfig::new().enable(crate::config::QrCode);
+        let result = crate::Scanner::with_config(config).scan(&mut image);
+        let mut data: Vec<_> = result.symbols().iter().map(|s| s.data()).collect();
+        data.sort();
+        assert_eq!(data, [b"inner", b"outer"]);
+    }
+
+    #[test]
+    fn far_corner_must_be_near_that_of_a_parallelogram() {
+        let code = |corner| qr_code_data {
+            version: 1,
+            bbox: [[0, 0], [210, 0], [0, 210], corner],
+            ..Default::default()
+        };
+        assert!(is_nearly_parallelogram(&code([228, 195])));
+        assert!(!is_nearly_parallelogram(&code([235, 210])));
+        assert!(!is_nearly_parallelogram(&code([210, 185])));
     }
 
     const NOISE_MODULE: i32 = 4;
