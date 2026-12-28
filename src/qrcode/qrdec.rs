@@ -5622,19 +5622,19 @@ impl QrReader {
         });
 
         let ncenters = searches.iter().map(|(centers, _)| centers.len()).max();
-        let mut budget = match self.region_budget {
+        self.budget = match self.region_budget {
             Some(budget) => budget.local,
             None => SearchBudget(SearchBudget::for_image(ncenters.unwrap_or(0)).0 / 4),
         };
         #[cfg(test)]
-        let granted = budget.0;
+        let granted = self.budget.0;
 
         let image_window = window_logs(width, height, 0);
         let mut pixels_left = width * height / LOCAL_MASK_SHARE;
         let mut mask = Vec::new();
         let mut reads = 0;
         for (search, triplet) in triplets {
-            if budget.0 == 0 {
+            if self.budget.0 == 0 {
                 break;
             }
             let centers = triplet.map(|i| &searches[search].0[i]);
@@ -5656,7 +5656,7 @@ impl QrReader {
                 continue;
             }
             pixels_left -= pixels;
-            budget.spend(SearchBudget::ATTEMPT);
+            self.budget.spend(SearchBudget::ATTEMPT);
 
             // Light everywhere but around the current triplet.
             if mask.is_empty() {
@@ -5682,11 +5682,11 @@ impl QrReader {
         }
 
         if let Some(regions) = &mut self.region_budget {
-            regions.local = budget;
+            regions.local = self.budget;
         }
         #[cfg(test)]
         {
-            self.total_spent += granted - budget.0;
+            self.total_spent += granted - self.budget.0;
         }
         reads
     }
@@ -7940,6 +7940,25 @@ mod tests {
         assert_eq!(budget.local.0, 0);
         assert_eq!(budget.region.0, RegionBudget::PER_REGION);
         assert_eq!(budget.pool.0, RegionBudget::POOL);
+    }
+
+    #[test]
+    fn every_version_tried_with_a_local_mask_uses_its_budget() {
+        const SIDE: usize = 1000;
+        let page = vec![255; SIDE * SIDE];
+        // The modules at the last finder are smaller, as in a larger version.
+        let far = NOISE_MODULE * 14;
+        let centers = [
+            noise_center([60, 60]),
+            noise_center([60 + far, 60]),
+            finder_center([60, 60 + far], NOISE_MODULE - 1, &|p| p),
+        ];
+        let mut reader = QrReader::default();
+        reader
+            .unread_searches
+            .push((centers.to_vec(), vec![[0, 1, 2]]));
+        let _ = reader.decode_locally(&mut qr_code_data_list::default(), &page, SIDE, SIDE);
+        assert_eq!(reader.total_spent, 2 * SearchBudget::ATTEMPT);
     }
 
     #[test]
